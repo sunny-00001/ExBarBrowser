@@ -168,6 +168,37 @@ int main() {
         CheckEq(TabDropTargetInView({}, 100, 0, 0, 0), -1, "空几何：-1");
     }
 
+    // ---- 拖拽实时让位：其它标签边拖边滑动，松手即落位（丝滑感的核心） ----
+    // 等宽 r：drag=0 往右拖到 drop=2 → B/C 各左移一格，D 不动，空槽落在 C 原格。
+    {
+        CheckEq(TabPreviewDx(r, 0, 2, 0), 0, "被拖标签自己不平移（浮层跟手）");
+        CheckEq(TabPreviewDx(r, 0, 2, 1), -100, "右拖：B 左移一格");
+        CheckEq(TabPreviewDx(r, 0, 2, 2), -100, "右拖：C 左移一格");
+        CheckEq(TabPreviewDx(r, 0, 2, 3), 0, "右拖：目标之后的 D 不动");
+        CheckEq(TabPreviewDx(r, 0, 1, 1), -100, "右拖一格：只 B 让位");
+        CheckEq(TabPreviewDx(r, 0, 1, 2), 0, "右拖一格：C 不动");
+        // 往左拖：drag=2 → drop=0，A/B 各右移一格，D 不动。
+        CheckEq(TabPreviewDx(r, 2, 0, 0), 100, "左拖：A 右移一格");
+        CheckEq(TabPreviewDx(r, 2, 0, 1), 100, "左拖：B 右移一格");
+        CheckEq(TabPreviewDx(r, 2, 0, 2), 0, "左拖：被拖标签不平移");
+        CheckEq(TabPreviewDx(r, 2, 0, 3), 0, "左拖：D 不动");
+        CheckEq(TabPreviewDx(r, 2, 1, 0), 0, "左拖一格：A 不动");
+        CheckEq(TabPreviewDx(r, 2, 1, 1), 100, "左拖一格：只 B 让位");
+        // 原地（还不知道落点）：全体不动，只有插入线随光标走。
+        CheckEq(TabPreviewDx(r, 1, 1, 0), 0, "原地：A 不动");
+        CheckEq(TabPreviewDx(r, 1, 1, 2), 0, "原地：C 不动");
+        // 步长必须按相邻格 real 间距算：pinned 窄格后跟普通格，步长不是统一宽。
+        const std::vector<RECT> mixed{RECT{0, 0, 40, 26}, RECT{40, 0, 140, 26},
+                                      RECT{140, 0, 240, 26}};
+        CheckEq(TabPreviewDx(mixed, 0, 2, 1), -40, "窄 pinned 在左：B 按被拖格宽度让位");
+        CheckEq(TabPreviewDx(mixed, 0, 2, 2), -40, "窄 pinned 在左：C 同步长，不与 B 重叠");
+        // 越界输入宁可返回 0，不猜一个会画错位置的偏移。
+        CheckEq(TabPreviewDx(r, -1, 2, 1), 0, "drag 未初始化：0");
+        CheckEq(TabPreviewDx(r, 0, 9, 1), 0, "drop 越界：0");
+        CheckEq(TabPreviewDx({}, 0, 0, 0), 0, "空几何：0");
+        CheckEq(TabPreviewDx(r, 0, 2, -1), 0, "i 越界（负）：0");
+    }
+
     std::printf(g_fail ? "\n有 %d 项失败\n" : "\n全部通过\n", g_fail);
     return g_fail ? 1 : 0;
 }

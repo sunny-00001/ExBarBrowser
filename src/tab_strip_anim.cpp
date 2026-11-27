@@ -31,6 +31,13 @@ void TabStrip::StartReorderAnim(const std::vector<int>& oldOrder,
         }
     }
     if (!reordered) return;
+    // 拖动提交引起的重排：拖动中其它标签已经实时让位到最终位置了，
+    // 这里再起动画会先把它们弹回原始位置、再滑一遍 —— 视觉上明显"跳一下"。
+    // 消费标志一次即清；非拖动来源（命令/热键/菜单）照常跑动画。
+    if (skipNextAnim_) {
+        skipNextAnim_ = false;
+        return;
+    }
     // 0 = 用户明确关掉了让位动画：直接落到最终位置，不留 animating_ 状态。
     // 判据放在"确实重排了"之后 —— 顺序没变时本来就不该起表。
     if (Config::Get().s().tabAnimMs <= 0) return;

@@ -88,6 +88,33 @@ inline int TabDropTargetInView(const std::vector<RECT>& rects, int draggedLeft, 
     return ideal;
 }
 
+// 拖动过程中的让位预览（**纯函数**，便于单测）：返回第 i 个标签此刻应该
+// 平移多少像素，把"被拖标签将要插入的位置"空出来。这是 Chrome/Firefox/dopus
+// 拖拽丝滑感的核心 —— 其它标签边拖边滑动，松手时已经是最终排布，没有跳变。
+//
+// 语义与 core::TabSet::Move 的「先删后插」严格对应：
+//   · 往右拖（drop > drag）：drag 之后、drop 及之前的标签各左移一格
+//   · 往左拖（drop < drag）：drop 及之后、drag 之前的标签各右移一格
+//   · 被拖标签自己不平移（由 DrawDragGhost 跟手绘制），原地留空槽
+//   · drop == drag（还没决定落点）：全体不动，只有插入线随光标走
+//
+// 步长统一取**被拖标签占用的宽度**（它右邻的 left 减自己的 left；末位则用
+// 自身宽度）。不能用"每个标签与自己前邻的间距"：pinned 窄格后跟普通宽格时
+// 两者步长不同，让位后的标签会互相重叠，松手瞬间"跳一下"。
+inline int TabPreviewDx(const std::vector<RECT>& rects, int drag, int drop, int i) {
+    const int n = static_cast<int>(rects.size());
+    if (n < 2 || drag < 0 || drag >= n || drop < 0 || drop >= n) return 0;
+    if (i < 0 || i >= n || i == drag || drop == drag) return 0;
+    const int step = (drag + 1 < n)
+                         ? static_cast<int>(rects[static_cast<size_t>(drag + 1)].left) -
+                               static_cast<int>(rects[static_cast<size_t>(drag)].left)
+                         : static_cast<int>(rects[static_cast<size_t>(drag)].right) -
+                               static_cast<int>(rects[static_cast<size_t>(drag)].left);
+    if (step <= 0) return 0;
+    if (drop > drag) return (i > drag && i <= drop) ? -step : 0;
+    return (i >= drop && i < drag) ? step : 0;
+}
+
 // x 是否落在"标签可视区"内（溢出处右侧属于 » 按钮，不属于任何标签）。**纯函数**。
 //
 // 判据必须按**点**判，不能只过滤标签自己的 rect：
@@ -250,6 +277,9 @@ private:
     // **插在这一侧的边界上**。只把目标标签刷成悬停底色，读起来是"这个标签被选中了"
     // ——Chrome / Edge / VS Code / Opus 一律画竖线，就是因为整格高亮有歧义。
     int DropLineX() const;
+    // 拖动中第 i 格的让位预览偏移（纯函数 TabPreviewDx 的成员包装，读当前瞬态）。
+    // 与 AnimDx 叠加：拖动时 AnimDx 为 0、PreviewDx 生效；松手后反之。
+    int PreviewDx(int i) const;
     // ---- 拖拽让位动画（实现见 tab_strip_anim.cpp）----
     // 只在"同规模重排"（拖拽提交）时启动：增删标签各有既有路径（rapid close 还要
     // 冻结宽度），把关闭/新建也做成滑动会打乱关闭钮的落点，得不偿失。
@@ -341,6 +371,11 @@ private:
     std::vector<int> animFrom_;
     ULONGLONG animStart_ = 0;
     bool animating_ = false;
+    // 拖动提交那一下的"跳过下一次让位动画"标志：拖动中其它标签已实时让位到
+    // 最终排布，松手后 SetTabs 直接落位即可，再跑一次动画反而从让位位置弹回
+    // 原始位置重滑一遍（视觉上"跳一下"）。HandleDragCommit 置位，
+    // StartReorderAnim 消费一次即清；CancelDrag 取消时也清（没提交就不跳）。
+    bool skipNextAnim_ = false;
     static constexpr UINT_PTR kAnimTimer = 4;   // 标签栏窗口内的定时器 id
     // 关闭按钮按下时锁定索引：up 必须用按下时的索引，否则按 A 松到 B 会关掉 B。
     int closeDownIdx_ = -1;

@@ -28,13 +28,18 @@ bool TabStrip::HandleDragCommit(HWND h) {
     dropIdx_ = -1;
     tearOff_ = false;
     dragId_ = -1;
-    ReleaseCapture();
+    // 【只在捕获确实属于本窗口时释放】无条件 ReleaseCapture 会把"别人抢走的
+    // 捕获"也一起放掉（弹层/别的控件 SetCapture 后，这里会误伤），且重复释放
+    // 会再派一次 WM_CAPTURECHANGED。与 CancelDrag 同一守卫口径，幂等。
+    if (GetCapture() == h) ReleaseCapture();
     // 【消息里传 id，不传下标】见 NotifyClose / NotifySelect 的注释：
     // 消息入队后集合可能已被别的消息改动，下标会指错标签。
     // to（落点）仍是下标 —— 那是空间语义，用户预期就是"放到那个位置"。
     if (tear && fromId >= 0) {
+        skipNextAnim_ = true;   // 预览已让位，落位后别再弹回重滑
         PostMessageW(parent_, WM_APP_TAB_TEAROFF, static_cast<WPARAM>(fromId), 0);
     } else if (moved && fromId >= 0) {
+        skipNextAnim_ = true;
         PostMessageW(parent_, WM_APP_TAB_MOVED, static_cast<WPARAM>(fromId),
                      static_cast<LPARAM>(to));
     }

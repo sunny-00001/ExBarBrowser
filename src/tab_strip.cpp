@@ -178,6 +178,7 @@ void TabStrip::CancelDrag(HWND h, bool releaseCapture) {
     dragging_ = false;
     dropIdx_ = -1;
     tearOff_ = false;   // 取消即退出脱离态：否则下次进栏会带着"移到新窗口"的提示
+    skipNextAnim_ = false;   // 没提交就别让下一次非拖动重排被误跳过
     if (releaseCapture && GetCapture() == h) ReleaseCapture();
     if (h && had) {
         InvalidateRect(h, nullptr, FALSE);

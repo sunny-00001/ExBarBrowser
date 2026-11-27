@@ -14,10 +14,11 @@ void TabStrip::Paint(HWND h) {
         const int clipR = clipRight ? clipRight : rc.right;
 
         for (size_t i = 0; i < tabRects_.size(); ++i) {
-            // 让位动画：按 AnimDx 偏移一格；正在拖的那格在原槽留空，
-            // 由 DrawDragGhost 跟随光标画（见 tab_strip_anim.cpp）。
+            // 让位动画 + 拖拽实时让位预览：两者互斥（拖动时 AnimDx=0，
+            // 松手后 PreviewDx=0），叠加是安全的。被拖的那格始终留空槽，
+            // 由 DrawDragGhost 跟随光标画 —— 其它格边拖边滑动腾位置。
             RECT r = tabRects_[i];
-            const int dx = AnimDx(static_cast<int>(i));
+            const int dx = AnimDx(static_cast<int>(i)) + PreviewDx(static_cast<int>(i));
             if (dx) OffsetRect(&r, dx, 0);
             if (r.right <= 0 || r.left >= clipR) continue;
             if (dragging_ && static_cast<int>(i) == dragIdx_) continue;

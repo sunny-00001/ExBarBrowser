@@ -201,6 +201,13 @@ int TabStrip::DropLineX() const {
     return TabDropLineX(tabRects_, dragIdx_, dropIdx_, dragging_);
 }
 
+int TabStrip::PreviewDx(int i) const {
+    // 只在"真在拖、且已决定落点不同"时让位。tear-off 脱离栏体时不让位
+    // （松手是移到新窗口，不是重排；让位会误导用户以为会插入这里）。
+    if (!dragging_ || tearOff_) return 0;
+    return TabPreviewDx(tabRects_, dragIdx_, dropIdx_, i);
+}
+
 void TabStrip::UpdateTooltipRects() {
     // 与 RebuildTooltip 用同一套筛选口径（空路径不登记），否则 id 会对不上。
     std::vector<RECT> rects;

@@ -105,7 +105,11 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
             // 里 `dragArm_ = false` 是同一件事 —— 若上一次拖拽经异常路径残留
             // （捕获被夺、Esc 没送达），下一次 MOUSEMOVE 会直接误入拖拽分支，
             // 标签跟着光标乱跳。规则优先的语义不能牺牲状态卫生。
-            CancelDrag(h, false);
+            // 【必须连捕获一起放】这里传 true：上一次若因 CANCELMODE/弹层残留了
+            // 本窗口的 capture，只清状态不放捕获会让全窗口鼠标消息继续被标签栏
+            // 吞掉（其他栏/视图全点不动）。CancelDrag 内有 GetCapture()==h 守卫，
+            // 没有捕获时是安全的 no-op。
+            CancelDrag(h, true);
             return 0;
         }
 
@@ -130,7 +134,12 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
                 const RECT& grabRc = tabRects_[static_cast<size_t>(tab)];
                 dragGrabDx_ = x - grabRc.left;
                 dragMouse_ = {x, y};
-                SetCapture(h);
+                // 【不在这里 SetCapture】按下只是"预备拖拽"，不是"正在拖拽"。
+                // 真正的捕获在 MOUSEMOVE 越过 4dp 死区时做（见本文件 dragging_
+                // 置位处）。在这里捕获等于"每次单击标签都独占全窗口鼠标"，
+                // 一旦 UP 因双击尾包/系统取消丢失，capture 就永久挂在标签栏，
+                // 整个程序除标签切换外全部点不动（实测 hwndCapture=TabStrip）。
+                // 标准做法（Chromium/VS Code）也是越过死区才抓捕获。
             }
             // 焦点与选中对 pinned 同样成立，所以放在"可否拖动"判断之外。
             // 焦点留在标签栏：作用域为"标签栏"的裸键（Shift+←/→/Home/End）才收得到。
@@ -141,11 +150,15 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_CANCELMODE:
-        // 系统取消模式（弹出菜单、切窗口、Alt+Tab 等）：拖拽必须收手。
+        // 系统取消模式（弹出菜单、切窗口、Alt+Tab、模态框等）：拖拽必须收手。
         // 与 WM_CAPTURECHANGED 互补 —— 后者只在捕获**真被夺走**时来，这条是
-        // 系统明确要求取消当前交互，此刻捕获可能还在本窗口。只靠前者会漏：
-        // 弹层抢焦点但没抢捕获时，dragIdx_ 会一直挂着，下次进栏就乱跳。
-        CancelDrag(h, false);
+        // 系统明确要求取消当前交互，**此刻捕获常常还在本窗口**。
+        //
+        // 【必须 true】先前这里写 false：标签按下就 SetCapture（即使只是单击），
+        // CANCELMODE 到时只清状态不放捕获 → capture 永久挂在标签栏 →
+        // 之后所有鼠标消息都投给标签栏，导航栏/视图/其他栏全部点不动，
+        // 表现正是"导航失效卡死"。CancelDrag 有 GetCapture()==h 守卫，幂等。
+        CancelDrag(h, true);
         return 0;
     case WM_CAPTURECHANGED:
         // 捕获被系统抢走（弹层弹出、切窗口、别的控件 SetCapture）：
@@ -199,6 +212,11 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         // 否则用户给标签配的鼠标规则会在尾巴 UP 上再触发一次动作。
         if (suppressDblUp_) {
             suppressDblUp_ = false;
+            // 【尾巴 UP 也要收尾拖拽】双击序列 DOWN→UP→DBLCLK→UP：
+            // 若第二次 DOWN 预备了拖拽（dragIdx_>=0），尾巴 UP 直接 return
+            // 会跳过提交/释放，捕获与瞬态全挂着 → 下一次移动误入拖拽、
+            // 其它控件收不到鼠标。DBLCLK 本身不改拖拽状态，所以这里补上。
+            if (dragIdx_ >= 0) HandleDragCommit(h);
             return 0;
         }
         // 【先提交拖拽，再问鼠标规则】规则层没有理由在松手这一刻接管一个
