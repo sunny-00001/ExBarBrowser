@@ -225,19 +225,29 @@ void App::ShowTabMenu(int index, int action) {
         return;
     }
 
+    // 下面三条不依赖具体标签：标签栏空白处右键菜单也走这里（index = -1），
+    // 必须在 ref 检查之前处理，否则会被静默吞掉。
+    // "新建标签页"与"+"按钮、tab.new 同义：开一个此电脑作为全新起点。
+    // 以前它和 kTabMenuClone 一模一样（都复制当前路径），两个菜单项名不副实 ——
+    // 现在"新建"= 新起点、"复制标签"= 同路径副本，语义分开。
+    if (action == kTabMenuNew) {
+        CommandBus::Get().Invoke(CmdId::TabNew, Args::Empty(), Actor::Ui());
+        return;
+    }
+    if (action == kTabMenuSwitcher) {
+        CommandBus::Get().Invoke(CmdId::TabSwitcher, Args::Empty(), Actor::Ui());
+        return;
+    }
+    if (action == kTabMenuReopen) {
+        // 无参重开最近关闭的一条，与菜单 .Cmd(CmdId::TabReopenClosed) 标记一致。
+        CommandBus::Get().Invoke(CmdId::TabReopenClosed, Args::Empty(), Actor::Ui());
+        return;
+    }
+
     const int id = tabSet_.IdAt(index);
     const core::TabRef* ref = tabSet_.Find(id);
     if (!ref) return;   // 下面每个动作都要作用在某个标签上；找不到就放弃
     switch (action) {
-    // "新建标签页"与"+"按钮、tab.new 同义：开一个此电脑作为全新起点。
-    // 以前它和 kTabMenuClone 一模一样（都复制当前路径），两个菜单项名不副实 ——
-    // 现在"新建"= 新起点、"复制标签"= 同路径副本，语义分开。
-    case kTabMenuNew:
-        CommandBus::Get().Invoke(CmdId::TabNew, Args::Empty(), Actor::Ui());
-        break;
-    case kTabMenuSwitcher:
-        CommandBus::Get().Invoke(CmdId::TabSwitcher, Args::Empty(), Actor::Ui());
-        break;
     case kTabMenuClose: invokeIndex(CmdId::TabClose); break;
     case kTabMenuCloseOther: invokeIndex(CmdId::TabCloseOther); break;
     case kTabMenuCloseLeft: invokeIndex(CmdId::TabCloseLeft); break;
@@ -253,6 +263,10 @@ void App::ShowTabMenu(int index, int action) {
         break;
     }
     case kTabMenuCopyTitle: invokeIndex(CmdId::TabCopyTitle); break;
+    // 标签组：三个动作都作用于被右键标签所属的组，invokeIndex 把下标透给 handler。
+    case kTabMenuGroupNext: invokeIndex(CmdId::TabGroupNext); break;
+    case kTabMenuGroupPrev: invokeIndex(CmdId::TabGroupPrev); break;
+    case kTabMenuGroupClose: invokeIndex(CmdId::TabGroupClose); break;
     case kTabMenuRename: {
         std::wstring name = core::DisplayTitle(*ref);
         // 输入框初值给"当前显示名"，用户直接改比较顺手；清空即取消改名。
@@ -274,10 +288,6 @@ void App::ShowTabMenu(int index, int action) {
     case kTabMenuMoveFirst: invokeIndex(CmdId::TabMoveFirst); break;
     case kTabMenuMoveLast: invokeIndex(CmdId::TabMoveLast); break;
     case kTabMenuMoveNewWindow: invokeIndex(CmdId::TabMoveNewWindow); break;
-    case kTabMenuReopen:
-        // 无参重开最近关闭的一条，与菜单 .Cmd(CmdId::TabReopenClosed) 标记一致。
-        CommandBus::Get().Invoke(CmdId::TabReopenClosed, Args::Empty(), Actor::Ui());
-        break;
     default:
         break;
     }

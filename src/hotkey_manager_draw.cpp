@@ -16,9 +16,14 @@
 
 namespace {
 
-// 状态列文案。序列键优先于"可用"：它是另一类东西，不是"这条键能用"。
-const wchar_t* StatusText(int status, bool sequence) {
+// 状态列文案。序列键 / 鼠标优先于"可用"：它们是另一类东西，不是"这条键能用"。
+const wchar_t* StatusText(int status, bool sequence, bool mouse, bool unbound) {
     if (sequence) return L"序列";
+    if (mouse) return L"鼠标";
+    // 显式解绑（keymap.json 里写 "-")不是"可用"——它按设计按不出来。
+    // 以前这里落到 default 显示"可用"，用户看着一行"未绑定 / 可用"会以为
+    // 清除没生效，又去点一次清除（而清除对已解绑行是 no-op）。
+    if (unbound) return L"已禁用";
     switch (status) {
     case 1: return L"冲突";       // kConflict
     case 2: return L"系统占用";   // kReserved
@@ -31,7 +36,8 @@ const wchar_t* StatusText(int status, bool sequence) {
 
 void HotkeyManager::Paint(HWND hwnd) {
     if (!theme_) return;
-    ui::PaintBuffered(hwnd, theme_->bg, [this](HDC dc, const RECT& rc) {
+    ui::PaintBuffered(hwnd, SurfaceBackgroundFill(*theme_, theme_->bg),
+                      [this](HDC dc, const RECT& rc) {
         (void)rc;
         PaintToolbar(dc);
         PaintRail(dc);
@@ -44,7 +50,7 @@ void HotkeyManager::Paint(HWND hwnd) {
 // ---------------------------------------------------------------- 工具栏
 
 void HotkeyManager::PaintRail(HDC dc) {
-    ui::FillRectColor(dc, colA_, theme_->bg);
+    ui::FillRectColor(dc, colA_, SurfaceBackgroundFill(*theme_, theme_->bg));
 
     // 标题
     RECT tr{colA_.left + theme_->S(16), colA_.top + theme_->S(8), colA_.right - theme_->S(10),
@@ -58,9 +64,9 @@ void HotkeyManager::PaintRail(HDC dc) {
     const int radius = theme_->radiusBtn();
     const int gSaved = SaveDC(dc);
     IntersectClipRect(dc, railList_.left, railList_.top, railList_.right, railList_.bottom);
-    for (int i = 0; i < static_cast<int>(groups_.size()); ++i) {
-        const Group& g = groups_[static_cast<size_t>(i)];
-        const int top = railList_.top + i * rh;
+    for (int vi = 0; vi < static_cast<int>(visibleGroups_.size()); ++vi) {
+        const Group& g = groups_[static_cast<size_t>(visibleGroups_[static_cast<size_t>(vi)])];
+        const int top = railList_.top + vi * rh;
         const RECT r{railList_.left + theme_->S(4), top, railList_.right - theme_->S(4), top + rh};
         if (r.bottom <= railList_.top || r.top >= railList_.bottom) continue;
         const bool on = group_ == g.id;
@@ -69,7 +75,7 @@ void HotkeyManager::PaintRail(HDC dc) {
             // 选中项左侧一条实心标记 —— 与设置对话框左栏同一手法（页签的选中边）。
             RECT bar{r.left, r.top + theme_->S(6), r.left + theme_->S(3), r.bottom - theme_->S(6)};
             ui::FillRound(dc, bar, theme_->accent, theme_->S(2));
-        } else if (i == hoverGroup_) {
+        } else if (vi == hoverGroup_) {
             ui::FillRound(dc, r, theme_->rowHover, radius);
         }
 
@@ -111,7 +117,7 @@ void HotkeyManager::PaintRail(HDC dc) {
 // ---------------------------------------------------------------- 中栏
 
 void HotkeyManager::PaintTable(HDC dc) {
-    ui::FillRectColor(dc, colB_, theme_->bg);
+    ui::FillRectColor(dc, colB_, SurfaceBackgroundFill(*theme_, theme_->bg));
     const int pad = theme_->S(12);   // 空结果提示与滚动条的内边距
 
     // 搜索框与录制按钮已搬到工具栏（见 PaintToolbar），这里不再画。
@@ -121,7 +127,7 @@ void HotkeyManager::PaintTable(HDC dc) {
     // 列矩形读 columns_（LayoutRows 算的那一份）—— 绘制与排序命中同一来源，
     // 不再"从第一行反推"。视图为空时 columns_ 仍然是有效几何（它只依赖
     // body_ 的宽度），所以搜索无结果时表头也不会跳位。
-    ui::FillRectColor(dc, tableHead_, theme_->rowHover);
+    ui::FillRound(dc, tableHead_, theme_->rowHover, theme_->R(3));
     for (const Column& c : columns_) {
         ui::DrawTextRow(dc, theme_->font, c.title, c.rc, theme_->sub,
                         DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -172,6 +178,43 @@ void HotkeyManager::PaintTable(HDC dc) {
         RECT thumb{body_.right - theme_->S(3), thumbY, body_.right - theme_->S(1), thumbY + thumbH};
         ui::FillRound(dc, thumb, theme_->line, theme_->S(1));
     }
+
+    // ---- F1 速查卡：覆盖在中栏上，点任意处或 Esc 收掉 ----
+    //
+    // 【为什么要画出来而不是塞进状态栏】状态栏只有一行，放不下这张表；
+    // 而"记不住快捷键"正是工具栏存在的理由 —— 给一张随时可翻的卡，
+    // 比把每个按钮的文字长期堆在工具栏上更省地方。
+    if (helpVisible_) {
+        const int w = std::min(theme_->S(420), static_cast<int>(body_.right - body_.left - theme_->S(24)));
+        const int h = std::min(theme_->S(260), static_cast<int>(body_.bottom - body_.top - theme_->S(24)));
+        RECT card{body_.left + (body_.right - body_.left - w) / 2,
+                  body_.top + (body_.bottom - body_.top - h) / 2,
+                  body_.left + (body_.right - body_.left + w) / 2,
+                  body_.top + (body_.bottom - body_.top + h) / 2};
+        ui::FillRound(dc, card, theme_->panelBg, theme_->radiusBtn());
+        ui::FrameRoundColor(dc, card, theme_->radiusBtn(), theme_->accent);
+        static const wchar_t* const kLines[] = {
+            L"快捷键速查（点任意处 / Esc 关闭）",
+            L"↑ ↓        在列表里移动，Shift+↑↓ 连选",
+            L"回车 / 空格  为选中行录制新组合键",
+            L"Delete     清除选中行的键位",
+            L"F2         还原此项默认",
+            L"Ctrl+A     全选当前筛选下的行",
+            L"Ctrl+Z / Y 撤销 / 重做",
+            L"Ctrl+C     复制选中命令的 id",
+            L"Ctrl+F     回到搜索框；录制键 → 按键筛选",
+            L"F1         显示这张卡",
+        };
+        const int lh = theme_->S(20);
+        RECT lr{card.left + theme_->S(16), card.top + theme_->S(12),
+                card.right - theme_->S(16), card.top + theme_->S(12) + lh};
+        for (int i = 0; i < static_cast<int>(std::size(kLines)); ++i, lr.top += lh, lr.bottom += lh) {
+            if (lr.top >= card.bottom - theme_->S(6)) break;
+            ui::DrawTextRow(dc, i == 0 ? theme_->fontBold : theme_->font, kLines[i], lr,
+                            i == 0 ? theme_->accent : theme_->text,
+                            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+    }
 }
 
 void HotkeyManager::PaintRow(HDC dc, int vi) {
@@ -184,7 +227,7 @@ void HotkeyManager::PaintRow(HDC dc, int vi) {
     if (multi) {
         // 多选的行统一用 wash 底（与单选同一个色）：多选是"单选的一个超集"，
         // 用两种颜色会让人以为它们是两种不同的东西。
-        ui::FillRectColor(dc, rl.row, theme_->wash);
+        ui::FillRound(dc, rl.row, theme_->wash, theme_->R(3));
         // 最左一条 accent：单选时是 2px 实心，多选时 2px 也画 —— 但只给
         // **光标行**（selSetting_）画，其余多选行画 1px 淡色，
         // 于是"当前看的是哪一行"在多选里依然分得出来。
@@ -192,7 +235,7 @@ void HotkeyManager::PaintRow(HDC dc, int vi) {
         RECT bar{rl.row.left, rl.row.top, rl.row.left + barW, rl.row.bottom};
         ui::FillRectColor(dc, bar, sel ? theme_->accent : theme_->softSel);
     } else if (vi == hoverRow_) {
-        ui::FillRectColor(dc, rl.row, theme_->rowHover);
+        ui::FillRound(dc, rl.row, theme_->rowHover, theme_->R(3));
     }
 
     RECT dot{rl.row.left + theme_->S(16), 0, rl.row.left + theme_->S(16) + theme_->S(6), 0};
@@ -212,8 +255,9 @@ void HotkeyManager::PaintRow(HDC dc, int vi) {
         const std::wstring hint = conflictPending_ ? (L"再按一次确认")
                                                    : (HeldModsText() + L"…");
         RECT chipIn{rl.chip.left, rl.chip.top, rl.chip.right, rl.chip.bottom};
-        ui::FillRound(dc, chipIn, theme_->editBg, theme_->S(3));
-        ui::FrameRectColor(dc, chipIn, conflictPending_ ? theme_->danger : theme_->accent);
+        ui::FillRound(dc, chipIn, theme_->editBg, theme_->R(3));
+        ui::FrameRoundColor(dc, chipIn, theme_->R(3),
+                         conflictPending_ ? theme_->danger : theme_->accent);
         ui::DrawTextRow(dc, theme_->font, hint, chipIn,
                         conflictPending_ ? theme_->danger : theme_->accent,
                         DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -230,9 +274,11 @@ void HotkeyManager::PaintRow(HDC dc, int vi) {
     else if (row.status == kReserved) sc = theme_->accent;
     else if (row.status == kUnimplemented) sc = theme_->inert;
     else if (row.sequence) sc = theme_->inert;
+    else if (row.mouse) sc = theme_->sub;
+    else if (row.unbound) sc = theme_->inert;
     // 可共存的同键：不标"冲突"（那是误报），改在"可用"后面加一个弱后缀。
     // 让用户知道"这个键还有别人用"，但不逼他去修。
-    std::wstring statusText = StatusText(row.status, row.sequence);
+    std::wstring statusText = StatusText(row.status, row.sequence, row.mouse, row.unbound);
     if (row.status == kOk && row.peers.empty() && !row.softPeers.empty()) {
         statusText += L"·同键";
         sc = theme_->inert;
@@ -240,27 +286,13 @@ void HotkeyManager::PaintRow(HDC dc, int vi) {
     ui::DrawTextRow(dc, theme_->font, statusText, rl.status, sc,
                     DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
-    // 序列行整体压暗一档：它们是**只读**的参考信息（要改得动 keymap.json 的状态机），
-    // 与可编辑的热键混在一起时，用户点了发现按钮是灰的才知道"这条不能改"。
-    // 与其让他在工具栏上试错，不如在行上先说清。只压标题，不动键位芯片 ——
-    // 芯片本身是"信息"，压暗会让它读不清。
-    if (row.sequence) {
-        // 用"画一遍更淡的标题"实现：重画覆盖即可，不必引入 alpha 混合。
-        // 底色要与该行当前的底一致（选中行是 wash、悬停是 rowHover、其余是 bg），
-        // 否则会在选中/悬停行上擦出一道底色块 —— 那比"没压暗"更难看。
-        COLORREF under = theme_->bg;
-        if (IsSelectedSetting(row.src.setting)) under = theme_->wash;
-        else if (vi == hoverRow_) under = theme_->rowHover;
-        ui::FillRectColor(dc, rl.title, under);
-        ui::DrawTextRow(dc, theme_->font, row.src.title, rl.title, theme_->inert,
-                        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-    }
 }
 
 void HotkeyManager::PaintChip(HDC dc, const RECT& rc, const std::wstring& text, bool emphasis,
                               COLORREF fg) {
-    ui::FillRound(dc, rc, theme_->editBg, theme_->S(3));
-    ui::FrameRectColor(dc, rc, emphasis ? theme_->accent : theme_->editBorder);
+    ui::FillRound(dc, rc, theme_->editBg, theme_->R(3));
+    ui::FrameRoundColor(dc, rc, theme_->R(3),
+                         emphasis ? theme_->accent : theme_->editBorder);
     // 等宽字体：Combination 里的 + 与字母在比例字体下宽度不一，一串键位会左右抖。
     ui::DrawTextRow(dc, theme_->fontMono, text, rc, fg,
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -268,7 +300,7 @@ void HotkeyManager::PaintChip(HDC dc, const RECT& rc, const std::wstring& text, 
 
 void HotkeyManager::PaintSourceDot(HDC dc, const RECT& rc, const Row& row) {
     if (!row.custom && !row.unbound) return;
-    ui::FillRectColor(dc, rc, row.custom ? theme_->accent : theme_->inert);
+    ui::FillRound(dc, rc, row.custom ? theme_->accent : theme_->inert, theme_->R(3));
 }
 
 // ---------------------------------------------------------------- 右栏
@@ -281,45 +313,73 @@ void HotkeyManager::PaintDetail(HDC dc) {
 
     const Row* row = Selected();
     if (!row) {
-        RECT er{detailBox_.left, detailBox_.top + theme_->S(40), detailBox_.right,
-                detailBox_.top + theme_->S(64)};
-        ui::DrawTextRow(dc, theme_->font, L"在左侧选择一条命令", er, theme_->inert,
-                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        if (tableType_ == kTypeMouse) {
+            // 鼠标表可能一条规则都没有（mouse.json 的 rules 为空）——
+            // 这时右栏也得能新增，否则用户永远加不回第一条。
+            auto drawPrimary = [&](const RECT& rc, const wchar_t* text) {
+                ui::FillRound(dc, rc, theme_->editBg, theme_->R(3));
+                ui::FrameRoundColor(dc, rc, theme_->R(3), theme_->accent);
+                ui::DrawTextRow(dc, theme_->font, text, rc, theme_->accent,
+                                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+            };
+            drawPrimary(detail_.resetAll, L"＋ 新增鼠标规则…");
+            RECT tip{detailBox_.left, detailBox_.top + theme_->S(8), detailBox_.right,
+                     detailBox_.top + theme_->S(32)};
+            ui::DrawTextRow(dc, theme_->font, L"还没有鼠标规则。点下面按钮新增一条。", tip,
+                            theme_->sub, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        } else {
+            RECT er{detailBox_.left, detailBox_.top + theme_->S(40), detailBox_.right,
+                    detailBox_.top + theme_->S(64)};
+            ui::DrawTextRow(dc, theme_->font, L"在左侧选择一条命令", er, theme_->inert,
+                            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        }
         return;
     }
 
     ui::DrawTextRow(dc, theme_->fontBold, row->src.title, detail_.title, theme_->text,
                     DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
-    // 命令 id 用等宽：它是可复制、可粘到 hotkey.set 里的字符串。
-    ui::DrawTextRow(dc, theme_->fontMono, row->src.command, detail_.cmd, theme_->inert,
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
-    ui::DrawTextRow(dc, theme_->font, L"当前键位", detail_.keyLabel, theme_->sub,
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    // ---- 三块表单字段：标签和边框画在父窗口，内容由原生 EDIT 显示 ----
+    const UINT labelFmt = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    auto fieldBox = [&](const RECT& box) {
+        ui::FillRound(dc, box, theme_->editBg, theme_->R(3));
+        ui::FrameRoundColor(dc, box, theme_->R(3), theme_->editBorder);
+    };
+    ui::DrawTextRow(dc, theme_->font, L"命令", detail_.cmdLabel, theme_->sub, labelFmt);
+    fieldBox(detail_.cmdBox);
+    // 命令字段右端的 ⌄：可点，复用 popup_list 的命令列表。
+    if (detail_.cmdDrop.right > detail_.cmdDrop.left) {
+        const int px = theme_->iconChevron();
+        const int cx = (detail_.cmdDrop.left + detail_.cmdDrop.right - px) / 2;
+        const int cy = (detail_.cmdDrop.top + detail_.cmdDrop.bottom) / 2;
+        ui::DrawChevron(dc, cx, cy, px, theme_->sub, 1);
+    }
+    ui::DrawTextRow(dc, theme_->font, L"范围", detail_.scopeLabel, theme_->sub, labelFmt);
+    fieldBox(detail_.scopeBox);
+    ui::DrawTextRow(dc, theme_->font, L"键位", detail_.keyLabel, theme_->sub, labelFmt);
 
+    // 捕获态：键位 EDIT 已隐藏，这一块改画"按下组合键…"的实时回显框。
     const bool thisCapture = capturing_ && row->src.setting == captureSetting_;
     if (thisCapture) {
-        RECT box = detail_.keyChip;
-        ui::FillRound(dc, box, theme_->editBg, theme_->S(3));
-        ui::FrameRectColor(dc, box, conflictPending_ ? theme_->danger : theme_->accent);
+        ui::FillRound(dc, detail_.keyBox, theme_->editBg, theme_->R(3));
+        ui::FrameRoundColor(dc, detail_.keyBox, theme_->R(3),
+                            conflictPending_ ? theme_->danger : theme_->accent);
         const std::wstring hint = conflictPending_ ? L"再按一次确认" : (HeldModsText() + L"…");
-        ui::DrawTextRow(dc, theme_->font, hint, box,
+        ui::DrawTextRow(dc, theme_->font, hint, detail_.keyBox,
                         conflictPending_ ? theme_->danger : theme_->accent,
                         DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-    } else if (row->sequence) {
-        PaintChip(dc, detail_.keyChip, row->keyText, false, theme_->sub);
     } else {
-        PaintChip(dc, detail_.keyChip, row->keyText, row->custom,
-                  row->unbound ? theme_->inert : theme_->text);
+        fieldBox(detail_.keyBox);
     }
 
-    // 来源：一句话说清"这个键是我改的还是默认的"。没有这一行，用户改完过两天
-    // 就不知道哪些是自己动过的（VS Code 的 Source 列就是干这个的）。
+    // 来源：一句话说清"这个键是我改的还是默认的"。范围已经有了独立字段，
+    // 这里不再重复（重复两处的范围一旦不同步，用户不知道该信哪个）。
     std::wstring source = L"默认";
-    if (row->sequence) source = L"序列（只读）";
+    if (row->sequence) source = L"序列键";
+    else if (row->mouse) source = row->src.mouseBuiltin ? L"内置默认（只读）" : L"我加的规则";
     else if (row->unbound) source = L"已解绑";
     else if (row->custom) source = L"已自定义";
-    ui::DrawTextRow(dc, theme_->font, L"来源 " + source + L" · 范围 " + row->src.scope, detail_.meta,
+    ui::DrawTextRow(dc, theme_->font, L"来源 " + source, detail_.meta,
                     theme_->sub, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     if (!row->sequence && !row->unbound && !row->src.nativeKey.empty() &&
@@ -354,29 +414,45 @@ void HotkeyManager::PaintDetail(HDC dc) {
                         DT_WORDBREAK | DT_NOPREFIX);
     }
 
-    // 三个动作按钮。序列键不能在这儿改（要改序列得动 keymap.json 的状态机），
-    // 所以按钮灰掉并把原因写在下面的提示里 —— 比点了没反应诚实。
-    const bool editable = !row->sequence;
+    // 只有鼠标内置默认不可改（要覆盖它得在 mouse.json 里另加一条）。
+    // 序列键现在可编辑 —— 按回车走文本弹窗（见 hotkey_manager_sequence.cpp）。
+    const bool editable = !(row->mouse && row->src.mouseBuiltin);
     const bool dim = !editable;
     auto drawButton = [&](const RECT& rc, const wchar_t* text, bool primary, bool disabled) {
-        ui::FillRound(dc, rc, disabled ? theme_->rowHover : theme_->editBg, theme_->S(3));
-        ui::FrameRectColor(dc, rc, disabled ? theme_->editBorder
-                                           : (primary ? theme_->accent : theme_->editBorder));
+        ui::FillRound(dc, rc, disabled ? theme_->rowHover : theme_->editBg, theme_->R(3));
+        ui::FrameRoundColor(dc, rc, theme_->R(3),
+                            disabled ? theme_->editBorder
+                                     : (primary ? theme_->accent : theme_->editBorder));
         COLORREF fg = disabled ? theme_->disabled : (primary ? theme_->accent : theme_->text);
         ui::DrawTextRow(dc, theme_->font, text, rc, fg,
                         DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
     };
-    drawButton(detail_.edit, thisCapture ? L"取消改键（Esc）" : L"编辑键位…", true, dim);
-    drawButton(detail_.clear, L"清除键位", false, dim);
-    // 逐条还原是常规动作（VS Code / JetBrains 的默认入口），不需要确认；
-    // 全量还原是破坏性的，藏在两步确认后面，并且按钮文案会当场变。
-    drawButton(detail_.reset, L"还原此项默认", false, dim);
-    drawButton(detail_.resetAll, resetArmed_ ? L"再点一次：确认还原全部" : L"还原全部默认…",
-               false, false);
+    if (row->mouse) {
+        drawButton(detail_.edit, L"编辑规则…", true, dim);
+        drawButton(detail_.clear, L"删除规则", false, dim);
+        drawButton(detail_.reset, L"还原（移除此规则）", false, dim);
+        drawButton(detail_.resetAll, L"＋ 新增鼠标规则…", true, false);
+    } else if (row->sequence) {
+        drawButton(detail_.edit, L"编辑序列…", true, dim);
+        drawButton(detail_.clear, L"删除序列", false, dim);
+        drawButton(detail_.reset, L"还原此项默认", false, dim);
+        drawButton(detail_.resetAll, resetArmed_ ? L"再点一次：确认还原全部序列" : L"还原全部序列…",
+                   false, false);
+    } else {
+        drawButton(detail_.edit, thisCapture ? L"取消改键（Esc）" : L"编辑键位…", true, dim);
+        drawButton(detail_.clear, L"清除键位", false, dim);
+        // 逐条还原是常规动作（VS Code / JetBrains 的默认入口），不需要确认；
+        // 全量还原是破坏性的，藏在两步确认后面，并且按钮文案会当场变。
+        drawButton(detail_.reset, L"还原此项默认", false, dim);
+        drawButton(detail_.resetAll, resetArmed_ ? L"再点一次：确认还原全部" : L"还原全部默认…",
+                   false, false);
+    }
 
     const wchar_t* hint = row->sequence
-                              ? L"序列键要在 keymap.json 的 sequences 里改"
-                              : L"回车 / 双击 = 改键 · Delete = 清除";
+                              ? L"回车 / 双击 = 编辑序列 · Delete = 删除 · 写回 data/keymap.json"
+                              : (row->mouse
+                                     ? L"回车 = 编辑规则 · Delete = 删除 · 改动写回 data/mouse.json"
+                                     : L"回车 / 双击 = 改键 · Delete = 清除");
     ui::DrawTextRow(dc, theme_->font, hint, detail_.hint, theme_->inert,
                     DT_WORDBREAK | DT_NOPREFIX);
 }
@@ -384,7 +460,7 @@ void HotkeyManager::PaintDetail(HDC dc) {
 // ---------------------------------------------------------------- 状态栏
 
 void HotkeyManager::PaintStatus(HDC dc) {
-    ui::FillRectColor(dc, statusBar_, theme_->bg);
+    ui::FillRectColor(dc, statusBar_, SurfaceBackgroundFill(*theme_, theme_->bg));
     RECT sep{statusBar_.left, statusBar_.top, statusBar_.right, statusBar_.top + 1};
     ui::DrawSeparator(dc, sep, false, theme_->line);
 

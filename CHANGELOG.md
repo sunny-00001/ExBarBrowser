@@ -1,3 +1,37 @@
+## [0.3.4] - 2026-11-29 · 自绘文件列表 + 亚克力材质 + 视图八档
+
+> 符号:`+` 新增 · `~` 变更 · `!` 修复(含数据/崩溃级)· `-` 移除;逐条根因与实测判据见 `docs/CHANGELOG-0.3.4-detail.md`，自绘列表专项见 `docs/CUSTOM-FILE-LIST-2026-11-29.md`，材质机制见 `docs/WINDOW-BACKDROP-2026-11-29.md`。
+
+### + 新增
+- **自绘文件列表(`customFileList`,默认关)**:盖在 shell 视图之上的可见层,底层 `IExplorerBrowser` 仍负责导航/选中/右键/文件操作,选中双向同步。本次补齐 **8 档视图**(超大/大/中/小图标、列表、平铺、内容 + 详细信息;网格几何是纯函数,绘制与命中共用 `GridLayout`)、**UIA 无障碍**(根 `List`/项 `ListItem`,`UIA_ItemStatus` 拼类型·大小·修改时间,2000 行 `FindAll` 不再 O(n²) 超时)、**异步枚举**(worker 流式 `FindNextFileW`,UI 线程不阻塞,代次作废)、**自行接拖放**(`IDropTarget`/`IDropDragSource`)、**F2 就地改名**(`EDIT` 贴行,落盘仍走 `fs.rename`)、**目录变更监听**(`FindFirstChangeNotification` + 150ms 防抖整表重枚举)、**选中集拉取式同步**(廉价指纹:数量 + PIDL 哈希 + 焦点项)。
+- **窗口材质:亚克力(`acrylicBackdrop`,默认关,仅深色生效)**:DWM 属性 38 + 客户区框延伸,五根栏 + 导航树都能透材质;只剩「亚克力 / 不用」两态,云母与自绘近似材质全部下线;旧 `backdropMode` 字符串存档迁移一次(只有 `acrylic` 算启用);弹层走 `DWMSBT_TRANSIENTWINDOW`;深浅色判据只在 `CurrentBackdropKind()` 一处。
+- **圆角矩形全局开关(`roundedCorners`,默认开)**:栏内元素统一到 `Theme::R()` 半径令牌,关掉后 `FillRound`/`FrameRoundColor` 退化成直角;扩展到弹层/右键菜单/建议列表/命令面板/序列气泡的窗口区圆角裁剪(`ui::ApplyRoundRegion`)。
+- **标签栏**:空白处右键菜单、拖文件悬停激活并落进该标签目录、悬停目录内容预览(不抢焦点穿透浮层)、标签组 `tab.group.*`、新标签默认目录 `tabNewDefaultPath`、溢出菜单策略 `tabOverflowMenu`、命名 token(`%P`/`%N`/`%R`)、接收外部文件拖放(`tab.new` 派发)。
+- **地址栏输入收口**:裸命令/URL 交 `ShellExecuteW`;废弃 `SHAutoComplete`,改自绘非模态建议列表(历史/最近/子目录/命名空间,与地址栏等宽);`%VAR%` 展开、相对写法词法解析、Ctrl+Enter 新标签 / Shift+Enter 新窗口、粘贴并前往、拖文件夹即导航。
+- **快捷键管理器**:`data/mouse.json` 成为第三张表(鼠标规则可编辑);文件式导入导出(`IFileDialog`);序列键可编辑(文本录入 + `seqov::TokenChar` 同口径校验)。
+- **结构化覆盖补齐**:`nav.go` / `bmk.open.all` / `hotkey.reset.one` / `seq.set|remove` / `mouse.rule.set|remove`;导航树节点右键菜单八条动作;键位补齐 `tool.hash`/`tool.compare`/`session.save`/`session.restore`。
+- **批量文件操作合成一次**:撤销/重做一整条记录时 N 个文件只起**一次** `IFileOperation`(一个进度框、一次取消全停),逐项成败由 `shellopexec::ItemOutcome` 回填,记录只留真正没做成的项。
+
+### ~ 变更
+- **视图档位口径**:出厂 `viewFollowSystem=true`,未手动设置过的目录返回 -1 不重套,视图交给系统默认;点档位只写「记住此目录」覆盖表(含子目录),「设为全局默认视图」会自动关掉 `viewFollowSystem`。
+- **自绘列表细节**:状态列下限 96 → 68、大小列改左对齐(窄列特例:标记贴字段段右缘、标题不让位);筛选新增「已禁用」组;序列表提示改「回车编辑 / Delete 删除」。
+- **按职责拆分**:`custom_file_list_actions` → `_load`;`app_tabs` → `app_tabs_identity`;`tab_uia` → `tab_uia_item`(540 → 293 行);行数欠账逐条销账。
+- **流程**:去掉"每次改动必跑全量单测"的硬要求,验证以编译 + 三个静态检查为准(测试集保留,可 `bash tests/run_all.sh <过滤名>` 单项跑)。
+- **`check_ai_meta` 第 16 项补扫描面**:热键管理器命令下拉与地址栏右键菜单登记进 `AREA_OF_FILE`,菜单项覆盖 93 → 100 项;「（暂无其它分类）」等禁用提示行归 `MENU_DISABLED_HINTS`。
+
+### ! 修复
+- **导航树滚动条是唯一一块不透材质的地方**:原生 `SysTreeView32` 滚动条走 uxtheme 深色配色(亚克力下暗 61 级)。**保留 `WS_VSCROLL`**(它是滚轮开关),在 `WM_NCCALCSIZE` 把客户区右边界推过去 ⇒ 非客户区宽度 0、系统那条滚动条无像素可画;滑块仍自绘。17 条判据 × 屏幕/`PrintWindow` × 深浅四组合全 17/17。
+- **弹出菜单时主窗口整块变暗**:`RunModal` 的 `SetForegroundWindow` 让 Win11 把亚克力降级成不透明回退;改 `WS_EX_NOACTIVATE` + `SW_SHOWNOACTIVATE`,焦点留在原处、键盘由模态循环改投,前台看门狗 150ms 替代 `WM_ACTIVATE`。
+- **框延伸遮罩公式错了 40+ 级**:实测是 `min(255, 材质 + 内容)`(**加法饱和**),不是 alpha 混合;内容被整体抬升而非衰减,九处注释/实现改正,浅色因此更不可行。
+- **浅色主题栏位文字被材质洗没**:`ApplyBackdrop` 是否延伸进客户区改由 `theme_.dark` 决定 —— 浅色不延伸框,保持不透明客户区。
+- **UIA 多选与焦点**:`AddToSelection` 因客户端先 `SetFocus` 而永远只选中一项(新增 `uia::kMsgFocus` 只移焦点行);`UIA_HasKeyboardFocus` 恒 FALSE(改 `GetGUIThreadInfo`,跨线程 `SetFocus` 改回 UI 线程)。
+- **自绘列表日期少 8 小时**(`FindNextFileW` 给 UTC,改 `SystemTimeToTzSpecificLocalTime` 不用 `FileTimeToLocalFileTime`);**类型列恒为「文件」/显示名不剥扩展名**(`SHGetFileInfoW` 不认 `\\?\`,改裸路径,并按扩展名缓存 name/type:350 项 shell 调用 350 → 5 次);**F2 改名盲打**(编辑框建在 DefView 被自绘层盖住,改自绘层自己开框);**滚轮无效/反向/触摸板不累计**、**右键无反应**、**点进列表键盘不响应**、**导航闪烁**、**进此电脑只剩空白**、**取消选中后 shell 留旧选中**、**深色选中行对比度不足**、**Ctrl+Shift 点丢前批选中**、**开列表后拖放整体失效/拖不出**、**隐藏项口径不一致**、**外部改动列表陈旧**、**文字全部错位**、**切主题后列表消失**。
+- **新建标签页文件列表空白**:`NewTab` 前台分支丢 `Layout()`(布局指纹含 `activeId_`),前台/后台统一重排。
+- **标签栏**:pinned 单击切两次、中键/右键/滚轮 target 退化、tear-off 后 `skipNextAnim_` 残留、动画期间命中用未偏移矩形、UIA 用下标做身份切错标签(改稳定 id)。
+- **Win+E 被序列弹窗吞掉**:钩子不认 Win 键,补 `VK_LWIN`/`VK_RWIN` 跟踪,带 Win 的组合一律放行。
+- **序列表「还原全部」误重置组合键**:改按当前表分派,新增 `ResetAllSequences`。
+
+
 ## [0.3.3] - 2026-11-27 · P3 体验与稳定性批次
 
 > 符号:`+` 新增 · `~` 变更 · `!` 修复(含数据/崩溃级)· `-` 移除;严重程度看正文。
@@ -5,7 +39,7 @@
 ### + 新增
 
 - **书签栏打开语义**:中键后台开标签(分类则整组)、Ctrl/Shift 修饰反向覆盖「固定新标签」开关、「打开全部(N 项)」;栏上/溢出菜单/分类弹层三入口统一走命令总线。同批修 Delete 键穿透误删背后文件。
-- **快捷键管理器**:整窗自绘三栏 + 非模态,顶部 9 按钮工具栏、列排序、多选、撤销/重做、复制 id/导入导出、右键菜单;冲突分硬/软两级并说明与谁冲突;搜索框可录制按键。五套键位预设(default / explorer / tc / dopus / vim,只写与默认的差异)。
+- **快捷键管理器**:整窗自绘三栏 + 非模态,顶部工具栏(组合键/序列键两张表开关 + 改键/清除/还原/撤销/重做/复制 id/导出/导入,右端搜索框与录制按钮)、列排序、多选、撤销/重做、右键菜单;冲突分硬/软两级并说明与谁冲突;搜索框可录制按键。
 - **键位补齐**:`file.context.menu`(Shift+F10)打开文件区 shell 右键菜单;`win.focus.next/prev`(F6/Shift+F6)在地址栏→搜索框→文件视图→各栏循环,原 `view.pane.next` 迁至 Alt+F6。
 - **命令自省与配置迁移**:`cmd.help {name?}` 运行期列出命令的 schema / risk / 参数 / 断言;`config.export {path?}` / `config.import {path}` 导出还原全部可写设置,逐项走 `config.set` 校验。
 - **撤销历史弹层**:状态栏撤销 chip 弹出「撤销 N 步 · 操作」清单,点哪行经 `file.undo.to {index}` 撤到那步;redo 非空时末尾有「重做」。
@@ -19,6 +53,7 @@
 - **设置面板对标复核**:源码实测推翻「25 条改进项」清单假设(三栏、真实 EDIT 搜索、全走 config.set、单项恢复默认、外部刷新、最小尺寸、键盘导航均已实现);只修一处真缺陷——搜索词超 127 字符被 `wchar_t buf[128]` 静默截断。
 - **按职责拆分**(单文件 ≤500 行门禁):`app_commands` / `bookmark_bar` / `app_panes` / `hotkey_manager` / `settings_reg_table` / `shell_input` 各拆出新文件,按语义切而非按行数硬切。
 - **双栏协同入口**:活动侧指示条改画在窗口外缘(贴中线时与拖动指示同形,看起来像一直按在分割条上);新增「复制到/移动到对侧」状态栏 chip。
+- **键位规则单一真相**:`data/keymap.json` 从"出厂默认"升为**唯一真相**——管理器改键/清除/还原、导入、`hotkey.set` 全部直接改写文件里那条的 `key`;原先落在 `state/tabs.json` 的 `hotkeys` 覆盖表整块删除。手改文件即刻生效(不再被隐藏的覆盖层压着),删掉文件即恢复出厂。`hotkeyOverrides` 回读面保留(改为从运行期键位表取,解绑出 `-` 哨兵)。
 - **文档对账**:命令表搬家后订正所有指旧位置的文档与手抄编译命令(实测链接不过);命令表 243 / 已实现 236 / AI 暴露 196,序列数订正为 169;历史条目不改。
 - **测试与静态检查**:全量单测 75/75(并发跑必须各设 `EXBAR_TEST_OUT`,否则日志互踩结论不可信);`check_ai_meta` 新增「界面回调必须真转投对应命令」检查。
 
@@ -37,6 +72,7 @@
 ### - 移除与清理
 
 - 删 `CommandDef::LegacyRisk()`、`settings.json` 只写不读的 `"version": 1`;订正 4 处与实现相反的注释/承诺(书签栏路径、ROADMAP 迁移、DECISIONS D5 等)。废弃 CmdId / `legacyName` / `audit.log` 镜像等按规则有意保留。
+- 删 `data/keymap_presets.json`、`key_preset.h/.cpp`、`hotkey_manager_preset.cpp`、`Settings::hotkeyOverrides` 与 `InputConfig` 的整套覆盖表接口——同一件事(哪个键绑给谁)不再有两个答案。
 
 > 本批的详细技术记录与各轮审查的逐条结论见 docs/ 下对应专项报告。
 

@@ -7,6 +7,7 @@
 #include "platform_win.h"
 #include "popup_list_draw.h"   // 行绘制 + 宽度计算（独立职责，见该文件头）
 #include "popup_toggle.h"
+#include "theme.h"
 
 #include "ui_draw.h"
 
@@ -34,12 +35,14 @@ LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     }
     case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
-        RECT rc;
-        GetClientRect(h, &rc);
-        if (st) FillRect(dc, &rc, st->theme->brList);
-        EndPaint(h, &ps);
+        // 底色交给 PaintBuffered（深色纯黑遮罩 / 浅色实色 listBg）；
+        // LISTBOX 内的行底由 WM_DRAWITEM 逐行铺。
+        // st 为空（还没 Show 过）时不自绘：break 交给 DefWindowProc 处理 WM_PAINT。
+        // 以前这里塞了一个 RGB(255,255,255) 兜底 —— 那是"第二套调色板"的第一块砖，
+        // 深色下漏一帧就是一块白板。
+        if (!st) break;
+        ui::PaintBuffered(h, SurfaceBackgroundFill(*st->theme, st->theme->listBg),
+                          [](HDC, const RECT&) {});
         return 0;
     }
     case WM_NCPAINT: {
@@ -47,17 +50,11 @@ LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HDC dc = GetWindowDC(h);
         RECT rc;
         GetWindowRect(h, &rc);
-        // 四条边而不是 Rectangle+NULL_BRUSH：复用唯一的分隔线原语，少一套 pen/brush 样板。
         const int wndW = rc.right - rc.left;   // 不叫 w：本函数上半段已有一个 w
         const int hh = rc.bottom - rc.top;
-        RECT t{0, 0, wndW, 0};
-        RECT b{0, hh - 1, wndW, hh - 1};
-        RECT lf{0, 0, 0, hh};
-        RECT rt{wndW - 1, 0, wndW - 1, hh};
-        ui::DrawSeparator(dc, t, false, st->theme->line);
-        ui::DrawSeparator(dc, b, false, st->theme->line);
-        ui::DrawSeparator(dc, lf, true, st->theme->line);
-        ui::DrawSeparator(dc, rt, true, st->theme->line);
+        // 圆角外框走唯一原语；圆角开关关掉时半径归零，自动退回直角框。
+        ui::FrameRoundColor(dc, RECT{0, 0, wndW, hh}, st->theme->radiusPopup(),
+                            st->theme->line);
         ReleaseDC(h, dc);
         return 0;
     }
@@ -76,7 +73,7 @@ LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         dp.hot = st->hot;
         dp.curSel = st->curSel;
         dp.hotExpander = st->hotExpander;
-        dp.checkCol = st->checkCol;
+        // 左侧单槽（方案 C）：checkCol 字段保留兼容，绘制层已忽略，勾与图标共槽。
         // 拖拽插入线：画在"插到这一行之前"的那一行上（见 popup_list_draw.cpp）。
         dp.dropIndex = st->dropIndex;
         PopupDrawItem(dis->hDC, dis, dp);
@@ -86,8 +83,13 @@ LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!st) break;
         HDC dc = reinterpret_cast<HDC>(w);
         SetTextColor(dc, st->theme->text);
-        SetBkColor(dc, st->theme->listBg);
-        return reinterpret_cast<LRESULT>(st->theme->brList);
+        // 列表底走 win::ApplyCtlBackground 的 kListSurface（无材质 listBg / 材质下
+        // 纯黑遮罩 + 黑刷）。以前这里是「先算 SurfaceBackgroundFill，再用
+        // `bg == RGB(0,0,0)` 反推要不要换黑刷」—— 那是拿**返回值**去嗅探主题层的
+        // 决策，等于把"黑=透明"这条知识又抄了一份；而 `bg == CLR_INVALID` 那一支
+        // 早已不可达（浅色自绘材质下线后 SurfaceBackgroundFill 只返回实色或黑）。
+        return reinterpret_cast<LRESULT>(
+            win::ApplyCtlBackground(dc, *st->theme, win::CtlBacking::kListSurface));
     }
     case WM_ACTIVATE:
         if (!st) return 0;
@@ -105,6 +107,20 @@ LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             // 持有捕获 + 前景窗同线程（= 点的是本程序另一个窗口）时不关：
             // 那一组 DOWN/UP 由 ListSubclass 吞着，UP 判到"点在列表外"再关。
             if (popup::ShouldCloseOnDeactivate(st->self, st->list)) {
+                st->done = true;
+                PostMessageW(h, WM_CLOSE, 0, 0);
+            }
+        }
+        return 0;
+    case WM_TIMER:
+        // 前台看门狗（见 RunModal 的 SetTimer）。判据是**线程**而不是具体窗口：
+        // 本程序自己的任何窗口当前台都算"用户还在程序里"（点书签栏/标签栏时
+        // 前台可能换到别的顶层窗口，那种情况下不该收）。
+        if (w == kFgWatchTimer && st && !st->done) {
+            const HWND fg = GetForegroundWindow();
+            const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+            const DWORD myTid = GetWindowThreadProcessId(h, nullptr);
+            if (fgTid == 0 || fgTid != myTid) {
                 st->done = true;
                 PostMessageW(h, WM_CLOSE, 0, 0);
             }
@@ -152,9 +168,12 @@ static void RunModal(PopupState& st, HWND owner, POINT screen, int width, int he
 
     // WS_EX_COMPOSITED：整窗自绘 + 子 LISTBOX 时，先画到离屏再合成，避免
     // "先白后深"的闪一帧（深色主题下特别刺眼）。
+    st.owner = owner;
+    // 【WS_EX_NOACTIVATE：弹层不抢前台】理由见下面 ShowWindow 那一段。
     st.self = win::CreatePopup(kPopupClass, owner, &st,
-                               WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_COMPOSITED, WS_POPUP, x, y,
-                               width, height);
+                               WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_COMPOSITED |
+                                   WS_EX_NOACTIVATE,
+                               WS_POPUP, x, y, width, height);
     if (!st.self) return;
     // 内缩 1px：WM_NCPAINT 画的 1px 边框在客户区外沿，LISTBOX 满铺会把它盖掉
     // （视觉上"菜单没有边框"，与 mod 的圆角描边不一致）。
@@ -174,6 +193,8 @@ static void RunModal(PopupState& st, HWND owner, POINT screen, int width, int he
     // 滚动条变深色且为 hover 展开的窄条，颜色/宽度一次解决）。
     AllowDarkForWindow(st.list, st.theme->dark);
     win::ThemeControl(st.list, st.theme->dark);
+    // 父窗 + 列表按圆角裁剪（关掉开关时清空 region 回直角）。
+    ApplyPopupRegion(&st);
 
     SendMessageW(st.list, WM_SETFONT, reinterpret_cast<WPARAM>(st.theme->font), TRUE);
     // 可变行高：分隔线按 sepPx 插入，条目按 itemH（LBS_OWNERDRAWVARIABLE 下
@@ -226,9 +247,39 @@ static void RunModal(PopupState& st, HWND owner, POINT screen, int width, int he
         }
     }
 
-    ShowWindow(st.self, SW_SHOW);
-    SetForegroundWindow(st.self);
-    SetFocus(st.list);
+    // 框延伸必须在最终尺寸确定后设（ResizeToFit 可能改过窗口大小）。
+    // 深色登记必须先于材质：DWM 依此决定材质深浅，漏登记会把弹层判成浅色窗。
+    ApplyDarkTitleBar(st.self, st.theme->dark);
+    AllowDarkForWindow(st.self, st.theme->dark);
+    ApplyBackdrop(st.self, CurrentBackdropKind(), st.theme->dark);
+    // 【弹层不抢前台 —— 这条是"开菜单主窗口变暗"的根因修复】
+    //
+    // 原来这里是 ShowWindow(SW_SHOW) + SetForegroundWindow(st.self)：弹层一开，
+    // 主窗口就真的**失去前台/激活**。Win11 对非激活窗口的亚克力是**不透明回退**
+    // （材质不再采样身后内容），于是整窗从"半透明磨砂"变成"一块死灰"，标题栏
+    // 也一起变灰 —— 用户看到的就是"弹出弹层时窗口像失焦一样自动变暗、没有通透感"。
+    //
+    // 现在：窗口带 WS_EX_NOACTIVATE + SW_SHOWNOACTIVATE ⇒ 前台始终是主窗口，
+    // 主窗口保持激活态，材质保持"活跃"渲染。
+    //
+    // 【为什么不能 SetFocus(list)】Win32 有一条不变量：**焦点窗口必须是活动窗口的
+    // 后代**。给一个非活动的顶层窗口的子控件 SetFocus，系统会顺手把它激活 ——
+    // 实测（tmp_probe/verify_popup_noactivate.py）：ShowWindow(SW_SHOWNOACTIVATE)
+    // 之后 GetForegroundWindow() 还是主窗口，一旦 SetFocus(list) 就变成弹层自己，
+    // 主窗口又变回非激活态，白改。所以焦点**留在原处**，键盘改由下面的模态循环
+    // 直接改投给列表（见循环里那段 msg.hwnd 改写）。
+    //
+    // 与 nav_bar_suggest.cpp 的非模态建议列表同一套口径（那边也是 NOACTIVATE +
+    // SW_SHOWNOACTIVATE），只是那边焦点本来就该留在 EDIT，这里则谁都不动。
+    //
+    // 代价：收不到 WM_ACTIVATE(WA_INACTIVE)（永远不激活），所以"用户切走了"
+    // 改由前台看门狗定时器兜（见下面 SetTimer 与 PopupProc 的 WM_TIMER）。
+    HWND prevFocus = GetFocus();
+    ShowWindow(st.self, SW_SHOWNOACTIVATE);
+    // 一行诊断：fg 应当等于 owner（主窗口）而不是弹层自己；focus 应当**不是** list。
+    // 若 fg 是别的程序，说明弹层是在非前台状态下被命令/键位打开的 —— 看门狗会立刻收掉它。
+    LogDbg(L"[popup] 非激活弹层 owner=%p fg=%p focus=%p list=%p", (void*)owner,
+           (void*)GetForegroundWindow(), (void*)GetFocus(), (void*)st.list);
 
     // 【再点即收的机制所在】把鼠标捕获交给列表。
     //
@@ -242,6 +293,11 @@ static void RunModal(PopupState& st, HWND owner, POINT screen, int width, int he
     // 那一下只用来关菜单，不会同时触发被点的控件。与时间无关，因此不存在
     // "用户想收回时窗口早过期"的问题。
     SetCapture(st.list);
+    // 前台看门狗：弹层不激活 ⇒ 没有 WA_INACTIVE 可等。用户 Alt+Tab / 点别的程序时，
+    // 靠这拍把弹层收掉（否则会留下一个"捕获在手、界面在外"的关不掉的菜单）。
+    // 150ms 是"人能察觉的最慢一拍"与"每秒 6 次空转"之间的折中：读一次
+    // GetForegroundWindow 是纯用户态调用，没有可测开销。
+    SetTimer(st.self, kFgWatchTimer, 150, nullptr);
     // 外部移交的拖拽：进场即在拖（没有"按下"这一步可等），起始行号 -1 = 外部项。
     // 后续 WM_MOUSEMOVE 直接走 dragging 分支画插入线，UP 按落点提交或加入末尾。
     if (st.reorder.allowExternalFrom) {
@@ -259,12 +315,31 @@ static void RunModal(PopupState& st, HWND owner, POINT screen, int width, int he
     MSG msg{};
     int gm = 1;   // 初值非 0：首拍 st.done 已真时不会读未初始化值（与 modal::Run 同口径）
     while (!st.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+        // 【键盘改投给列表】弹层不激活 ⇒ 焦点不在列表上（SetFocus 会把它激活，
+        // 见上面那段）。于是键盘消息的 hwnd 是主窗口里原来那个控件 —— 直接派发
+        // 就等于"菜单开着时方向键在动地址栏"。这里把它改写成列表：方向键/回车/
+        // Esc/type-ahead 全部落到 ListSubclass 上，与"列表本来就有焦点"时逐字节同路径。
+        //
+        // 只改 WM_KEYDOWN/UP 与 WM_CHAR：WM_SYS* 不碰，否则 Alt+F4 之类会被吞掉
+        // （系统热键本来也在进队列之前就处理了，这里留一条明路）。
+        // TranslateMessage 在改写**之后**调，所以 WM_CHAR 也自动投给列表。
+        if ((msg.message == WM_KEYDOWN || msg.message == WM_KEYUP || msg.message == WM_CHAR) &&
+            msg.hwnd != st.list && !IsChild(st.self, msg.hwnd)) {
+            msg.hwnd = st.list;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
 
+    KillTimer(st.self, kFgWatchTimer);
     if (GetCapture() == st.list) ReleaseCapture();
+    // 【焦点要还回去】进场时我们已经不抢焦点了（见上面那段），但**点击列表内部**
+    // 仍可能把焦点拉进去（DefWindowProc 处理 WM_LBUTTONDOWN 时会 SetFocus）。
+    // 弹层一销毁，那个焦点窗口就没了 ⇒ 焦点落到 NULL，键盘从此失灵（最典型的
+    // 症状是"关掉菜单后方向键不响应，点一下才恢复"）。prevFocus 在 ShowWindow
+    // 之前取的，期间可能已被销毁（锚点控件重建），所以先判 IsWindow。
+    if (IsWindow(prevFocus)) SetFocus(prevFocus);
     RemoveWindowSubclass(st.list, ListSubclass, 1);
     // 注销要无条件做：不管这次是"选中/Esc"主动结束，还是"点外部/失活"被动结束，
     // 弹层没了的下一瞬间，同键的 Show* 都必须能正常打开。
@@ -281,10 +356,25 @@ void ClearTree(std::vector<TreeNode>& tree) {
 
 }  // namespace
 
+// 让弹层真的按圆角裁剪，而不只是画一圈描边：子 LISTBOX 满铺，会把 WM_NCPAINT
+// 描边外的四个角盖回去 —— 只有窗口 region 能同时裁掉父窗和列表。
+// 圆角开关关掉时 radius=0，清空 region 恢复满矩形，无需第二套绘制分支。
+void ApplyPopupRegion(PopupState* st) {
+    if (!st->self || !st->list || !st->theme) return;
+    RECT rc{};
+    GetClientRect(st->self, &rc);
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    const int radius = st->theme->radiusPopup();
+    // 父窗整窗裁剪；LISTBOX 内缩 1px 给描边留位，用自己客户区尺寸套同款圆角。
+    ui::ApplyRoundRegion(st->self, w, h, radius);
+    ui::ApplyRoundRegion(st->list, w - 2, h - 2, radius);
+}
+
 int ShowPopupList(HWND owner, const Theme& theme, POINT screen,
                   const std::vector<PopupRow>& rows, int minWidthPx, bool exactWidth,
                   int maxRows, const wchar_t* toggleKey, PopupInitial init,
-                  PopupReorder reorder) {
+                  PopupReorder reorder, PopupExpand expand) {
     if (rows.empty()) return -1;
 
     // 「再点即收」的兜底：正常情况下捕获模型已经让第二次点击到不了这里
@@ -301,13 +391,13 @@ int ShowPopupList(HWND owner, const Theme& theme, POINT screen,
     st.itemH = theme.S(24);
     st.sepPx = std::max(1, theme.S(2));   // 分隔线行高：2px（DPI 缩放下不为 0）
     st.iconS = theme.iconSmall();
-    st.checkCol = HasCheckedRow(rows);
     st.selectRow = init.selectRow;
     st.scrollTo = init.scrollTo;
     st.reorder = std::move(reorder);
-    // 宿主给了 rebuildRows → 行内容归弹层持有（重排后要就地刷新）。
+    st.expand = std::move(expand);
+    // 宿主给了 rebuildRows / onToggle → 行内容归弹层持有（重排或展开后要就地刷新）。
     // 否则弹层只借用调用方的只读数组，不复制也不改。
-    if (st.reorder.rebuildRows) {
+    if (st.reorder.rebuildRows || st.expand.onToggle) {
         st.rowsOwned = rows;
         st.rows = &st.rowsOwned;
         st.ownsRows = true;

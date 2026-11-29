@@ -11,8 +11,10 @@
 // → `LogDbg`（log）→ `win::ThemeControl`（platform_win，要 uxtheme）。早期文档只列了前三个，
 // 照抄必然链接失败 —— 记录在这里，省得下一个人重新试一遍。
 #include <cstdio>
+#include <vector>
 
 #include "keymap.h"
+#include "text_file.h"
 
 // 键位条数会随功能增长（新增快捷键就要 +1）。这里钉的是"目录与内置兜底表同步"，
 // 不是"冻结在某个数字"。改 data/keymap.json 后同步改这里，或者跑
@@ -127,6 +129,101 @@ int main(int argc, char** argv) {
                     kExpectedHotkeys, kExpectedSequences, km.hotkeys.size(),
                     km.sequences.size());
         return 3;
+    }
+
+    // ---- 写回：只动改过的那几条，别把用户手改的覆盖掉 ----
+    //
+    // 【为什么这条必须有】data/keymap.json 现在是**唯一真相**，而它同时是
+    // "用户会在编辑器里手改"的文件。若每次写回都把内存里 112 条 key 全铺一遍，
+    // 那么"程序开着时手改了两条 → 随后在管理器里改第三条"会把那两条静默覆盖成
+    // 启动时的旧值 —— 唯一真相被自己回写污染，这是最难查的一类数据损坏。
+    // 判据只能钉在纯函数上：SaveKeymap(only) 只写点名的那几条。
+    {
+        const std::wstring probe = L"keymap_write_probe.json";
+        const std::wstring v1 =
+            L"{\n  \"version\": 1,\n  \"hotkeys\": [\n"
+            L"    {\"setting\": \"sA\", \"command\": \"tab.close\", \"key\": \"Ctrl+1\"},\n"
+            L"    {\"setting\": \"sB\", \"command\": \"tab.new\", \"key\": \"Ctrl+2\"}\n"
+            L"  ],\n  \"sequences\": []\n}\n";
+        // 用户在编辑器里把 sB 改成 Ctrl+9（程序内存里仍是 Ctrl+2）
+        const std::wstring v2 =
+            L"{\n  \"version\": 1,\n  \"hotkeys\": [\n"
+            L"    {\"setting\": \"sA\", \"command\": \"tab.close\", \"key\": \"Ctrl+1\"},\n"
+            L"    {\"setting\": \"sB\", \"command\": \"tab.new\", \"key\": \"Ctrl+9\"}\n"
+            L"  ],\n  \"sequences\": []\n}\n";
+
+        int bad = 0;
+        tf::WriteText(probe, v1);
+        Keymap w;
+        if (!LoadKeymap(probe, &w) || w.hotkeys.size() != 2) {
+            std::printf("FAIL  写回用例：探针文件读不出来\n");
+            ++bad;
+        } else {
+            tf::WriteText(probe, v2);                 // 模拟用户手改
+            SetKeyInKeymap(&w, L"sA", L"Ctrl+5");     // 程序里只改 sA
+            std::vector<std::wstring> only{L"sA"};
+            if (!SaveKeymap(probe, w, &only)) {
+                std::printf("FAIL  写回用例：SaveKeymap(only) 返回失败\n");
+                ++bad;
+            }
+            Keymap back;
+            LoadKeymap(probe, &back);
+            std::wstring a, b;
+            for (const auto& h : back.hotkeys) {
+                if (h.setting == L"sA") a = h.key;
+                if (h.setting == L"sB") b = h.key;
+            }
+            if (a != L"Ctrl+5") {
+                std::printf("FAIL  改过的那条没写进去：sA=%ls（期望 Ctrl+5）\n", a.c_str());
+                ++bad;
+            }
+            if (b != L"Ctrl+9") {
+                std::printf("FAIL  没改的那条被内存旧值覆盖：sB=%ls（期望文件里的 Ctrl+9）\n",
+                            b.c_str());
+                ++bad;
+            }
+            // 反向：传 nullptr = 全写（「还原全部默认」那种场景），sB 才会变成内存值。
+            if (!SaveKeymap(probe, w, nullptr)) ++bad;
+            Keymap back2;
+            LoadKeymap(probe, &back2);
+            std::wstring b2;
+            for (const auto& h : back2.hotkeys)
+                if (h.setting == L"sB") b2 = h.key;
+            if (b2 != L"Ctrl+2") {
+                std::printf("FAIL  全写没生效：sB=%ls（期望内存里的 Ctrl+2）\n", b2.c_str());
+                ++bad;
+            }
+        }
+        std::remove("keymap_write_probe.json");
+        if (bad) return 4;
+    }
+
+    // ---- 「还原此项默认」写回**出厂值**，不是写空串 ----
+    //
+    // 出厂是空键的条目（靠 SystemKeyFor 兜底，如 hotkeyTabClose）与出厂就有
+    // 组合键的条目（如 hotkeyOpenWith = Ctrl+O）必须都回到"文件里那个写法"。
+    // 写死空串会让后者掉到系统原生键上，看起来像"还原成了另一个键"。
+    {
+        int bad = 0;
+        if (DefaultKeyFor(L"hotkeyOpenWith") != L"Ctrl+O") {
+            std::printf("FAIL  出厂值读错了：hotkeyOpenWith=%ls\n",
+                        DefaultKeyFor(L"hotkeyOpenWith").c_str());
+            ++bad;
+        }
+        Keymap t;
+        t.hotkeys.push_back({L"hotkeyOpenWith", L"CmdOpenWith", L"Ctrl+Alt+O"});
+        t.hotkeys.push_back({L"hotkeyTabClose", L"tab.close", L"Ctrl+Shift+W"});
+        ResetKeyInKeymap(&t, L"hotkeyOpenWith");
+        ResetKeyInKeymap(&t, L"hotkeyTabClose");
+        if (t.hotkeys[0].key != L"Ctrl+O") {
+            std::printf("FAIL  还原此项没写回出厂键：%ls\n", t.hotkeys[0].key.c_str());
+            ++bad;
+        }
+        if (!t.hotkeys[1].key.empty()) {
+            std::printf("FAIL  出厂空键的条目被还原成了非空：%ls\n", t.hotkeys[1].key.c_str());
+            ++bad;
+        }
+        if (bad) return 5;
     }
     return 0;
 }

@@ -55,6 +55,12 @@ void App::RefreshStats() {
     const bool pathChanged = (path != statsLastPath_);
 
     IShellView* view = p->view->CurrentView();
+    // 【视图没就绪就不要发布模型】启动首帧、导航中都会走到这里，此时
+    // CurrentView() 还是空。以前继续往下走，CollectViewStats 拿到 0，状态栏
+    // 就把"0 个对象"当真值画出来 —— 空白是"还没数"，0 是"数了，确实没有"，
+    // 后者是谎报，而且 800 ms 定时器下一次还会因为节流（非前台隔 5 拍）把
+    // 这个假值挂到 2.5 s 之后。保持上一拍的模型、等视图就绪再刷新才对。
+    if (!view) return;
     // 视图的**稳定身份**用它的窗口句柄，而不是 IShellView* 指针。
     //
     // 【为什么不能用指针】CurrentView() 返回的是 GetCurrentView 给的**引用**，

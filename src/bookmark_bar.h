@@ -143,6 +143,13 @@ public:
     // 与序列弹层用的是同一手法（见 input_router_overlay.cpp 的同类说明）。
     bool HandleWheelAt(UINT msg, WPARAM wParam, LPARAM lParam);
 
+    // 分类的「打开全部」能力（2026-11-28 B1 提升为 public）：菜单弹层与
+    // bmk.open.all 处理器共用这同一个实现，不是两套打开逻辑。
+    // 把一个分类的全部可打开子项各开一个标签；background=true 不打断当前视图；
+    // 返回成功条数。CountOpenableChildren 与它同口径，供文案计数与预检。
+    int OpenFolderChildrenInTabs(const std::wstring& folderId, bool background);
+    int CountOpenableChildren(const std::wstring& folderId) const;
+
 private:
     struct Item {
         std::wstring id;
@@ -207,19 +214,12 @@ private:
     // 于是另外两个入口的 Ctrl/Shift 无效、且绕过命令总线）。
     // 返回 true = 已打开（调用方不要再导航）；false = 无修饰覆盖，走默认。
     bool OpenPathWithMods(const std::wstring& path, int mods);
-    // 把一个分类的全部可打开子项各开一个标签（「打开全部」）。
-    // background = true 时不打断当前视图（中键/菜单默认）；返回成功条数。
-    int OpenFolderChildrenInTabs(const std::wstring& folderId, bool background);
     // UIA 的"激活"（IInvokeProvider::Invoke）：真的打开这一项。
     // 与鼠标左键同一条语义（叶子走 OpenPathWithMods，分类弹分类菜单），
     // 只是触发源不同 —— 无障碍入口不该是第二套操作模型。
     // 【为什么不是 Select】UIA 里 Select = 选中（焦点过去），Invoke = 激活（执行）。
     // 两者原先发同一条消息，导致读屏软件"激活书签"只移焦点、不打开（E23）。
     void UiaInvoke(int index);
-    // 分类下可打开的叶子数（递归）。菜单文案「打开全部（N 项）」用它，
-    // 与 OpenFolderChildrenInTabs 必须同口径 —— 写的数字与实际开的标签数不符，
-    // 比不写数字更糟。
-    int CountOpenableChildren(const std::wstring& folderId) const;
     void RebuildTooltip(HWND);
     void DragUpdate(HWND h, int x, int y);   // 拖动中：算插入线 + 重绘
     void DragFinish(HWND h, bool commit);    // 松手提交 / 取消

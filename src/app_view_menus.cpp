@@ -15,7 +15,20 @@
 #include "menu.h"            // ui::Menu（行构建与自动快捷键列）
 #include "shell_columns.h"   // 列枚举（与 view.columns.* 同一份实现）
 
-void App::ShowColumnMenu(POINT at) {
+// 自绘列表盖住 shell 视图时，shell 的列接口（list / set / 选择详细信息）都是"假成功"：
+// 改的是看不见的那一层，界面零变化。判据用**可见性**而不是开关 —— 枚举失败（例如
+// 虚拟文件夹）时自绘层会隐藏自己露出 shell 页面，那时 shell 的列是真在用的。
+bool App::RejectIfShellColumnsCovered() {
+    Pane* p = ActivePane();
+    if (!p || !p->customView || !p->customView->visible()) return false;
+    CommandBus::Get().NoteFailure(
+        L"自绘文件列表的列管理在列头右键（shell 的「选择详细信息」不生效）",
+        FailKind::NotSupported);
+    return true;
+}
+
+bool App::ShowColumnMenu(POINT at) {
+    if (RejectIfShellColumnsCovered()) return false;
     // 每次重开菜单都重新读列状态：上一次勾选已经通过 view.columns.set 落地，
     // 这里若沿用旧快照，第二次勾选会把前一次改动覆盖掉。
     for (;;) {
@@ -26,12 +39,12 @@ void App::ShowColumnMenu(POINT at) {
             if (!ok || cols.empty()) {
                 CommandBus::Get().NoteFailure(L"当前视图不支持详情列管理（需详细信息视图）",
                                          FailKind::NotSupported);
-                return;
+                return false;
             }
         } else {
             CommandBus::Get().NoteFailure(L"没有活动文件视图，无法选择详情列",
                                          FailKind::NotSupported);
-            return;
+            return false;
         }
 
         ui::Menu menu;   // 列勾选不挂 Cmd：参数是列 id 数组，键位表无按列绑的键
@@ -58,6 +71,7 @@ void App::ShowColumnMenu(POINT at) {
         args.Set(L"visible", std::move(arr));
         CommandBus::Get().Invoke(CmdId::ViewColumnsSet, Args::FromJson(args), Actor::Ui());
     }
+    return true;
 }
 
 void App::ShowZoomMenu(POINT at) {

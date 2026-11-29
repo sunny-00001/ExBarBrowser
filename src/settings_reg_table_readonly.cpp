@@ -17,8 +17,8 @@ namespace detail {
 void AppendReadonlyEntries(std::vector<Entry>& v) {
     // ---- 键位（只读）：写入走 hotkey.set / hotkey.clear / hotkey.reset ----
     v.push_back({L"hotkeys", Kind::Object,
-                 [](const Settings& s) { return HotkeyValue(s.hotkeyOverrides); }, nullptr,
-                 L"快捷键覆盖（只读：改 data\\keymap.json，或用 hotkey.set 等三条命令）", L"keys"});
+                 [](const Settings&) { return HotkeyValue(); }, nullptr,
+                 L"键位（只读：改 data\\keymap.json，或用 hotkey.set 等三条命令）", L"keys"});
 
     // ---- 窗口几何（只读）----
     // 直接改 window.x/y 而不改 window.valid，窗口会在下次启动落到奇怪位置；

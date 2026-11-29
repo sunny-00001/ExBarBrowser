@@ -82,6 +82,8 @@ void Config::Load() {
     s_.navBarAddressMinWidth =
         configio::ClampInt(root.GetInt(L"navBarAddressMinWidth", s_.navBarAddressMinWidth),
                            kNavBarAddressMinWidthMin, kNavBarAddressMinWidthMax);
+    s_.navBarEditCaretAtEnd =
+        root.GetBool(L"navBarEditCaretAtEnd", s_.navBarEditCaretAtEnd);
     s_.bookmarkBarTooltipWidth =
         configio::ClampInt(root.GetInt(L"bookmarkBarTooltipWidth", s_.bookmarkBarTooltipWidth),
                            kBookmarkBarTooltipWidthMin, kBookmarkBarTooltipWidthMax);
@@ -143,6 +145,8 @@ void Config::Load() {
                            kPopupDragThresholdMin, kPopupDragThresholdMax);
 
     s_.tabNewPos = root.GetStr(L"tabNewPos", s_.tabNewPos);
+    s_.tabNewDefaultPath = root.GetStr(L"tabNewDefaultPath", s_.tabNewDefaultPath);
+    s_.tabOverflowMenu = root.GetStr(L"tabOverflowMenu", s_.tabOverflowMenu);
     // 旧值 "right" 归一成 "end"（界面一直写着"最右"，一个取值两种行为）。
     if (str::IEquals(s_.tabNewPos.c_str(), L"right")) s_.tabNewPos = L"end";
     s_.confirmCloseTabs = root.GetBool(L"confirmCloseTabs", s_.confirmCloseTabs);
@@ -153,6 +157,11 @@ void Config::Load() {
     s_.tabMaxWidth = configio::ClampInt(root.GetInt(L"tabMaxWidth", s_.tabMaxWidth),
                                         kTabMaxWidthMin, kTabMaxWidthMax);
     if (!TabWidthsConsistent(s_.tabMinWidth, s_.tabMaxWidth)) s_.tabMaxWidth = s_.tabMinWidth;
+    // 标签形状：先归一成规范形（小写）再判合法 —— 手抄 "SLANT" 应该生效。
+    // 认不出的值回落 classic：经典样式永远是安全的那一档（形状画不出来时
+    // 不能变成"没有标签"）。
+    s_.tabShape = str::Lower(root.GetStr(L"tabShape", s_.tabShape));
+    if (s_.tabShape != tabshape::kSlant) s_.tabShape = tabshape::kClassic;
     s_.tabDragScrollMs = configio::ClampInt(root.GetInt(L"tabDragScrollMs", s_.tabDragScrollMs),
                                             kTabDragScrollMsMin, kTabDragScrollMsMax);
     s_.tabAnimMs = configio::ClampInt(root.GetInt(L"tabAnimMs", s_.tabAnimMs), kTabAnimMsMin,
@@ -164,6 +173,19 @@ void Config::Load() {
     // 深浅色：先归一成规范形（小写）再判合法 —— 手抄 "Dark" 应该生效。
     s_.themeMode = str::Lower(root.GetStr(L"themeMode", s_.themeMode));
     if (s_.themeMode != L"dark" && s_.themeMode != L"light") s_.themeMode = L"system";
+    // 亚克力材质效果：布尔开关，出厂 false。旧配置没有这个键时，从**老字段**
+    // backdropMode 迁移一次 —— 口径是"只有 acrylic 算启用"：
+    //   · mica / micaalt / off / 认不出的值 ⇒ false（云母两档都已下线）；
+    //   · acrylic ⇒ true。
+    // 为什么不是"落回默认"：老配置里明确写着 acrylic 的用户，升级后不该发现
+    // 特效被悄悄关掉；而写着 mica 的用户本来就没在用亚克力，迁移成 false 是对的。
+    if (root.Find(L"acrylicBackdrop") != nullptr) {
+        s_.acrylicBackdrop = root.GetBool(L"acrylicBackdrop", s_.acrylicBackdrop);
+    } else {
+        const std::wstring legacy = str::Lower(root.GetStr(L"backdropMode", backdropmode::kOff));
+        s_.acrylicBackdrop = (legacy == backdropmode::kAcrylic);
+    }
+    s_.roundedCorners = root.GetBool(L"roundedCorners", s_.roundedCorners);
 
     // 历史上限：手改成 0/负数会让历史永远空着，过大则配置里堆几百条路径。两头都夹。
     s_.recentLimit = configio::ClampInt(root.GetInt(L"recentLimit", s_.recentLimit),
@@ -183,6 +205,19 @@ void Config::Load() {
     s_.sortMode = configio::ClampInt(root.GetInt(L"sortMode", s_.sortMode), kSortModeMin, kSortModeMax);
     s_.sortAscending = root.GetBool(L"sortAscending", s_.sortAscending);
     s_.groupBy = configio::ClampInt(root.GetInt(L"groupBy", s_.groupBy), kGroupByMin, kGroupByMax);
+    s_.customFileList = root.GetBool(L"customFileList", s_.customFileList);
+    // 自绘列头偏好：字段表与夹取规则在 config_io_custom_list.cpp（与写端同一份）。
+    if (const json::Value* cl = root.Find(L"customList"))
+        configio::ReadCustomList(*cl, s_.customListPrefs);
+    // 视图模式优先级策略：-1（系统文件夹跟随全局）..7 合法，其余夹取。
+    s_.viewPrefs.systemFolderMode =
+        configio::ClampInt(root.GetInt(L"viewSysFolderMode", s_.viewPrefs.systemFolderMode),
+                           -1, kViewModeMax);
+    s_.viewPrefs.reapplyOnNavigate = root.GetBool(L"viewReapplyOnNav", s_.viewPrefs.reapplyOnNavigate);
+    // 出厂缺省 true（键不存在即为true）：除手动记住的目录外一律跟随系统默认。
+    s_.viewPrefs.followSystemDefault = root.GetBool(L"viewFollowSystem", s_.viewPrefs.followSystemDefault);
+    s_.viewPrefs.rules = configio::ReadViewModeRules(root);
+    s_.viewPrefs.migrated = root.GetBool(L"viewPrefsMigrated", s_.viewPrefs.migrated);
 
     s_.showNavPane = root.GetBool(L"showNavPane", s_.showNavPane);
     s_.showPreviewPane = root.GetBool(L"showPreviewPane", s_.showPreviewPane);
@@ -223,6 +258,34 @@ void Config::Load() {
     // ---- 状态：四份 state\*.json ----
     // 偏好从 settings.json 读，状态只从 state\ 读；两条互不覆盖。
     LoadStateFiles();
+
+    // 一次性视图策略迁移（0.3.3 及更早的 settings.json）。两个字段分开判：
+    //   · 系统档 -1 是旧出厂值（新出厂 = 6 平铺）。旧版里"跟随全局"意味着此电脑
+    //     跟着全局档走 —— 用户报的"此电脑有时不是平铺"就是它。
+    //   · viewMode=3 是旧出厂默认（新默认 5 详细信息）。3 也可能是用户点菜单留下
+    //     的，但旧版菜单点击会写全局，无法区分，故一次性升级。
+    // 【判据是键是否存在，不是它的值】新版本每次 Save 都写这个键，所以"键缺失"
+    // ⟺ "这份配置由旧版本写出"。用值判断会把用户后来主动选的系统档 -1（跟随全局）
+    // 也一并改掉 —— 那是明确选择，不能动（config_roundtrip 的 -1 回环用例会立刻抓到）。
+    // 放在 LoadStateFiles() 之后才能安全 Save()：否则 Save 会拿内存里的默认状态
+    // 覆盖 state\*.json，抹掉用户的标签/历史。
+    if (!root.Find(L"viewPrefsMigrated")) {
+        bool changed = false;
+        if (s_.viewPrefs.systemFolderMode < 0) {
+            s_.viewPrefs.systemFolderMode = 6;
+            changed = true;
+        }
+        if (s_.viewMode == 3) {
+            s_.viewMode = 5;
+            changed = true;
+        }
+        if (changed) {
+            LogDbg(L"[config] 迁移旧出厂视图组合 -> 全局=%d 系统档=%d（一次性）",
+                   s_.viewMode, s_.viewPrefs.systemFolderMode);
+        }
+        s_.viewPrefs.migrated = true;
+        Save();  // 顺带把标记写盘，此后不再进入本分支
+    }
 }
 
 bool Config::Save() {
@@ -244,6 +307,7 @@ bool Config::Save() {
     root.Set(L"statusBarHeight", json::Value::MakeInt(s_.statusBarHeight));
     root.Set(L"navBarSearchWidth", json::Value::MakeInt(s_.navBarSearchWidth));
     root.Set(L"navBarAddressMinWidth", json::Value::MakeInt(s_.navBarAddressMinWidth));
+    root.Set(L"navBarEditCaretAtEnd", json::Value::MakeBool(s_.navBarEditCaretAtEnd));
     root.Set(L"bookmarkBarTooltipWidth", json::Value::MakeInt(s_.bookmarkBarTooltipWidth));
     root.Set(L"bookmarkWheelStepDp", json::Value::MakeInt(s_.bookmarkWheelStepDp));
     root.Set(L"bookmarkOpenInNewTab", json::Value::MakeBool(s_.bookmarkOpenInNewTab));
@@ -273,15 +337,20 @@ bool Config::Save() {
     root.Set(L"popupMaxRows", json::Value::MakeInt(s_.popupMaxRows));
     root.Set(L"popupDragThreshold", json::Value::MakeInt(s_.popupDragThreshold));
     root.Set(L"tabNewPos", json::Value::MakeStr(s_.tabNewPos));
+    root.Set(L"tabNewDefaultPath", json::Value::MakeStr(s_.tabNewDefaultPath));
+    root.Set(L"tabOverflowMenu", json::Value::MakeStr(s_.tabOverflowMenu));
     root.Set(L"confirmCloseTabs", json::Value::MakeBool(s_.confirmCloseTabs));
     root.Set(L"hideTabBarWhenSingle", json::Value::MakeBool(s_.hideTabBarWhenSingle));
     root.Set(L"tabMinWidth", json::Value::MakeInt(s_.tabMinWidth));
     root.Set(L"tabMaxWidth", json::Value::MakeInt(s_.tabMaxWidth));
+    root.Set(L"tabShape", json::Value::MakeStr(s_.tabShape));
     root.Set(L"tabDragScrollMs", json::Value::MakeInt(s_.tabDragScrollMs));
     root.Set(L"tabAnimMs", json::Value::MakeInt(s_.tabAnimMs));
     root.Set(L"tabDragGhost", json::Value::MakeBool(s_.tabDragGhost));
     root.Set(L"tabTearOffDy", json::Value::MakeInt(s_.tabTearOffDy));
     root.Set(L"themeMode", json::Value::MakeStr(s_.themeMode));
+    root.Set(L"acrylicBackdrop", json::Value::MakeBool(s_.acrylicBackdrop));
+    root.Set(L"roundedCorners", json::Value::MakeBool(s_.roundedCorners));
     root.Set(L"recentLimit", json::Value::MakeInt(s_.recentLimit));
     root.Set(L"searchLimit", json::Value::MakeInt(s_.searchLimit));
     root.Set(L"closedTabLimit", json::Value::MakeInt(s_.closedTabLimit));
@@ -291,6 +360,22 @@ bool Config::Save() {
     root.Set(L"sortMode", json::Value::MakeInt(s_.sortMode));
     root.Set(L"sortAscending", json::Value::MakeBool(s_.sortAscending));
     root.Set(L"groupBy", json::Value::MakeInt(s_.groupBy));
+    root.Set(L"customFileList", json::Value::MakeBool(s_.customFileList));
+    // customList 是对象，字段表与夹取规则在 config_io_custom_list.cpp。
+    // 【已知缺口，别当成已覆盖】check_factory_settings.py 靠
+    // `root.Set(L"键", ...s_.成员)` 正则识别 settings.json 的字段全集，而这一行
+    // 的值是函数调用、FACTORY_SETTINGS 里也没有 customList —— 两边同时缺，
+    // 于是门禁一直是绿的。补它要同时改 package_release.py 的出厂对象与门禁的
+    // 对象/数组比对，两者都在评估面（需人工重签），先记在这里。
+    {
+        json::Value cl = configio::WriteCustomList(s_.customListPrefs);
+        root.Set(L"customList", cl);
+    }
+    root.Set(L"viewSysFolderMode", json::Value::MakeInt(s_.viewPrefs.systemFolderMode));
+    root.Set(L"viewReapplyOnNav", json::Value::MakeBool(s_.viewPrefs.reapplyOnNavigate));
+    root.Set(L"viewFollowSystem", json::Value::MakeBool(s_.viewPrefs.followSystemDefault));
+    root.Set(L"viewModeRules", configio::MakeViewModeRules(s_.viewPrefs.rules));
+    root.Set(L"viewPrefsMigrated", json::Value::MakeBool(s_.viewPrefs.migrated));
     root.Set(L"showNavPane", json::Value::MakeBool(s_.showNavPane));
     root.Set(L"showPreviewPane", json::Value::MakeBool(s_.showPreviewPane));
     root.Set(L"navPaneWidth", json::Value::MakeInt(s_.navPaneWidth));

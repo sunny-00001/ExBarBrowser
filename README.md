@@ -2,7 +2,7 @@
 
 **独立进程的文件浏览器** —— 自己的窗口、自己的标签栏、自己的 Shell 视图。不注入 explorer，不装全局钩子，单 exe 零运行时依赖，配置便携可整体拷走。
 
-> 当前版本：`0.3.3`（见仓库根 [VERSION](VERSION)） · 许可证：[MIT](LICENSE) · 平台：Windows 10/11 x64
+> 当前版本：`0.3.4`（见仓库根 [VERSION](VERSION)） · 许可证：[MIT](LICENSE) · 平台：Windows 10/11 x64
 
 ---
 
@@ -36,7 +36,7 @@
 
 - 快捷键 112 条（`data/keymap.json`，可直接在文件里改）+ 序列键 169 条（前缀状态机、3000 ms 超时、候选弹层、`Esc` 取消，模式总览弹窗可打字过滤）
 - 鼠标规则：目标区 × 按钮 × 触发（单击/双击/长按/四向滚轮）× 修饰键；shell 视图命中经子类 + UIA 汇入同一条规则引擎
-- 快捷键管理器：非模态自绘三栏，录制按键、冲突分级、撤销/重做、五套键位预设
+- 快捷键管理器：非模态自绘三栏，录制按键、冲突分级、撤销/重做、JSON 导入导出
 - 命令面板、命令自省（`cmd.help`）、配置导出/导入（`config.export` / `config.import`）
 
 ### 文件操作与扩展
@@ -185,8 +185,8 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1          # 还原
 bash build.sh                        # 增量构建
 bash build.sh --clean                # 全量重建
 bash build.sh --release              # 发布构建（独立 obj_release/）
-bash tests/run_all.sh                # 全部单测（数量自动枚举）
-bash tests/run_all.sh bookmark       # 只跑名字含 bookmark 的
+bash tests/run_all.sh bookmark       # 按过滤名单项跑（推荐；改哪块跑哪块）
+bash tests/run_all.sh                # 全量（测试集已过时，一般不跑）
 python tools/check_commands.py       # 命令表 / keymap / 处理器三方对账
 python tools/check_ai_meta.py        # AI 元数据 / schema / 断言 / 人机等价
 python tools/check_components.py     # 唯一实现 / 禁令 / 接线 / 输入纪律
@@ -198,7 +198,7 @@ python tools/agentctl.py tools --grep bmk  # 列出 AI 可见命令
 python tools/agentctl.py call bmk.list '{}'  # 调命令（进程外，无输入模拟）
 ```
 
-跑全量单测时，并行会话必须各设 `EXBAR_TEST_OUT=工程内/各自子目录`：共用同一个输出目录会互踩日志，导致"编译失败"的条目其实带着别的会话的通过日志。
+跑单测时（含单项），并行会话必须各设 `EXBAR_TEST_OUT=工程内/各自子目录`：共用同一个输出目录会互踩日志，导致"编译失败"的条目其实带着别的会话的通过日志。
 
 ### 关键约束
 

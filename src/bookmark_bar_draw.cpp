@@ -156,7 +156,7 @@ void BookmarkBar::RebuildTooltip(HWND h) {
 }
 
 void BookmarkBar::Paint(HWND h) {
-    ui::PaintBuffered(h, theme_->bar, [&](HDC mem, const RECT& rc) {
+    ui::PaintBuffered(h, BarBackgroundFill(*theme_), [&](HDC mem, const RECT& rc) {
         ui::ScopedFont font(mem, theme_->font);
 
         const int padX = theme_->S(2);
@@ -195,7 +195,8 @@ void BookmarkBar::Paint(HWND h) {
             // 只画与可视窗口有交集的项（滚出视野的项不画、不命中、不进 » 菜单）。
             if (!BmkInView(it.rc, viewRight_)) continue;
             const bool draggingThis = dragging_ && dragIdx_ == static_cast<int>(i);
-            if (hover_ == static_cast<int>(i) && !draggingThis) FillRect(mem, &it.rc, theme_->brHover);
+            if (hover_ == static_cast<int>(i) && !draggingThis)
+                ui::FillRound(mem, it.rc, theme_->hover, theme_->radiusBtn());
             // 图标格单独高亮：它是"列子目录"的按钮（等价面包屑分隔符），
             // 与右侧文字区（导航/分类菜单）是两个动作，需让用户看出边界。
             if (hoverIcon_ == static_cast<int>(i) && !draggingThis) {
@@ -226,10 +227,10 @@ void BookmarkBar::Paint(HWND h) {
             // 插入线表示"放到它旁边"，描边表示"放进它里面"。
             RECT r = items_[static_cast<size_t>(dropInto_)].rc;
             if (BmkInView(r, viewRight_)) {
-                ui::FrameRectColor(mem, r, theme_->accent);
+                ui::FrameRoundColor(mem, r, theme_->radiusBtn(), theme_->accent);
                 RECT in = r;
                 InflateRect(&in, -1, -1);
-                ui::FrameRectColor(mem, in, theme_->accent);
+                ui::FrameRoundColor(mem, in, theme_->radiusBtn(), theme_->accent);
             }
         } else if (dropPreview_ && dropIdx_ >= 0 &&
                    dropIdx_ <= static_cast<int>(items_.size())) {
@@ -252,7 +253,7 @@ void BookmarkBar::Paint(HWND h) {
         RestoreDC(mem, savedDc);   // 解除可视窗口裁切
 
         if (overflow_) {
-            if (hotOvf_) FillRect(mem, &ovfRc_, theme_->brHover);
+            if (hotOvf_) ui::FillRound(mem, ovfRc_, theme_->hover, theme_->radiusBtn());
             ui::DrawGlyph(mem, ico::IconId::More, ovfRc_, theme_->iconGlyph(), theme_->sub);  // More：与标签栏的下箭头区分
         }
 

@@ -37,9 +37,9 @@ struct PopupDrawParams {
     // 为什么由绘制层按行号自己判断画在哪一行：owner-draw 是**逐行**回调的，
     // 弹层没有"整块重画"的时机 —— 想画一条跨行的线，只能由那一行自己画。
     int dropIndex = -1;
-    // 左侧勾选列：Win32 菜单 / Windows 11 Fluent / ARIA menuitemcheckbox 的做法 ——
-    // 勾号占**最左边一整列**，不占文案。整列要么全在要么全不在
-    // （见 HasCheckedRow）。这里只决定"画不画"，勾的是哪一行看 PopupRow::checked。
+    // 左侧单槽（方案 C）：勾与图标共用一个图标槽，不再单开"勾选列"。
+    // checkCol 字段为历史兼容保留（测试/文档仍引用 HasCheckedRow 口径），
+    // 绘制层已忽略它 —— 勾在 DrawListRow 里按每行 checked 决定画在单槽或角标。
     bool checkCol = false;
 };
 

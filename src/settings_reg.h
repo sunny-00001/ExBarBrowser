@@ -24,12 +24,14 @@
 // 由界面猜 —— 界面猜就意味着"界面里有一份分类规则"，加一项时得记得同步两处，
 // 而漏同步的表现是"新设置项出现在错误的段落里"，没有任何检查会报。
 //
-// 【只读项】窗口几何、会话、标签个性化、键位覆盖这些"改了不会立即生效"或
+// 【只读项】窗口几何、会话、标签个性化、键位这些"改了不会立即生效"或
 // "运行时另有一份活状态"的项只提供读取：set 为空即只读，doc 里写清该用哪个
 // 入口。与其造一个半成品写入口，不如明确说"这只读"。
 #pragma once
 #include <functional>
+#include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "config.h"     // Settings：默认值与当前值的同一份映射
@@ -67,6 +69,36 @@ struct Option {
     std::wstring label;
     json::Value value;
 };
+
+// 由"稳定标识 + 中文显示名"的配对表造出选项清单（界面下拉用）。
+//
+// 【为什么取值与显示名必须同源】两者分开写两份时，改了一处忘了另一处，
+// 表现是"下拉里有的选项写进去就被拒"（白名单与显示清单分叉）。
+// 这里让它们来自同一张表 —— 与 themeMode / tabNewPos 的做法一致。
+//
+// 放在公共头而不是各 TU 各写一份：表本体已经拆成多个 TU（书签栏 / 快捷键面板 /
+// 只读观测面），辅助函数跟着拆就必然出现"改一处要动三个文件"的漂移。
+inline std::vector<Option> MakeStrOptions(
+    std::initializer_list<std::pair<const wchar_t*, const wchar_t*>> pairs) {
+    std::vector<Option> out;
+    for (const auto& p : pairs) {
+        Option o;
+        o.label = p.second;
+        o.value = json::Value::MakeStr(p.first);
+        out.push_back(std::move(o));
+    }
+    return out;
+}
+
+// 选项清单里的取值集合（给 StrSpec / StrEnumSet 的合法值白名单用）。
+//
+// 从同一张表取，不另抄一份：白名单与显示清单分叉 = "下拉里有、却写不进去"。
+inline std::vector<std::wstring> OptionValues(const std::vector<Option>& options) {
+    std::vector<std::wstring> out;
+    for (const auto& o : options)
+        if (o.value.IsString()) out.push_back(o.value.str);
+    return out;
+}
 
 // 分组（设置对话框左栏的一个标签页）。
 //

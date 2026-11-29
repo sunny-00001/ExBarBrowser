@@ -47,8 +47,16 @@ LRESULT CALLBACK ViewProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (self) self->OnSearchViewTimer();
         return 0;
     }
+    if (m == WM_TIMER && w == ShellView::kViewModeTimer) {
+        if (self) self->OnViewModeTimer();
+        return 0;
+    }
     if (m == WM_TIMER && w == ShellView::kThemeRestoreTimer) {
         if (self) self->RestoreThemeState();
+        return 0;
+    }
+    if (m == WM_TIMER && w == ShellView::kScrollbarPaintTimer) {
+        if (self) self->OnScrollbarPaintTimer();
         return 0;
     }
     if (m == WM_APP_NAV_REPLAY) {  // 兼容旧的直接投递

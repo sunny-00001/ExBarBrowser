@@ -76,11 +76,107 @@ unsigned ShellView::SelectionPaths(unsigned cap, std::vector<SelectionItem>& out
     return total;
 }
 
+unsigned long long ShellView::SelectionHash(unsigned cap) {
+    // FNV-1a 64 位。选中集为空时返回 0；空集与"没取到"在下游是同一件事。
+    unsigned long long h = 1469598103934665603ULL;
+    const auto fold = [&h](const void* data, size_t n) {
+        const unsigned char* p = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    if (!browser_) return 0;
+    IShellView* view = CurrentView();
+    if (!view) return 0;
+    unsigned count = 0;
+    IFolderView* fv = nullptr;
+    if (SUCCEEDED(view->QueryInterface(IID_IFolderView, reinterpret_cast<void**>(&fv))) && fv) {
+        int n = 0;
+        if (SUCCEEDED(fv->ItemCount(SVGIO_SELECTION, &n)) && n > 0) {
+            count = static_cast<unsigned>(n);
+            IEnumIDList* en = nullptr;
+            if (SUCCEEDED(fv->Items(SVGIO_SELECTION, IID_IEnumIDList,
+                                    reinterpret_cast<void**>(&en))) &&
+                en) {
+                const unsigned limit = cap == 0 ? count : (count < cap ? count : cap);
+                unsigned taken = 0;
+                while (taken < limit) {
+                    PITEMID_CHILD pidl = nullptr;
+                    if (en->Next(1, &pidl, nullptr) != S_OK || !pidl) break;
+                    // ILGetSize 含结尾的 0 项；直接按它哈希整个 PIDL。
+                    fold(pidl, ILGetSize(pidl));
+                    CoTaskMemFree(pidl);
+                    ++taken;
+                }
+                en->Release();
+            }
+        }
+        fv->Release();
+    }
+    view->Release();
+    if (count == 0) return 0;
+    // 数量折进去：超过 cap 时只有前 cap 条参与哈希，"选中变多/变少"靠这一步可见。
+    fold(&count, sizeof(count));
+    return h;
+}
+
+std::wstring ShellView::SelectionMarkedPath() {
+    if (!browser_) return std::wstring();
+    IShellView* view = CurrentView();
+    if (!view) return std::wstring();
+    std::wstring path;
+    IFolderView* fv = nullptr;
+    if (SUCCEEDED(view->QueryInterface(IID_IFolderView, reinterpret_cast<void**>(&fv))) && fv) {
+        // 先看数量：没有选中就没有标记项，省掉后面的调用。
+        int total = 0;
+        // 【注意这个 API 返回的是**下标**，不是 PIDL】`IFolderView::GetSelectionMarkedItem`
+        // 给的是"带选中标记（焦点框）的那一项在视图里的序号"，要再用 `Item(i, &pidl)`
+        // 换成子 PIDL。按 PIDL 去接会拿到 `int*` 形参的编译错误 —— 它和
+        // `IFolderView2::GetSelectedItem(i, &psi)` 是两回事。
+        int marked = -1;
+        PITEMID_CHILD child = nullptr;
+        if (SUCCEEDED(fv->ItemCount(SVGIO_SELECTION, &total)) && total > 0 &&
+            SUCCEEDED(fv->GetSelectionMarkedItem(&marked)) && marked >= 0 &&
+            SUCCEEDED(fv->Item(marked, &child)) && child) {
+            // 与 SelectionPaths 同一条解析口径：子 PIDL 必须带父 folder 解析，
+            // 否则会被当成桌面根的子项（文件名对、父目录错）。
+            IShellFolder* folder = nullptr;
+            fv->GetFolder(IID_IShellFolder, reinterpret_cast<void**>(&folder));
+            IShellItem* item = nullptr;
+            if (folder && SUCCEEDED(SHCreateItemWithParent(nullptr, folder, child, IID_IShellItem,
+                                                          reinterpret_cast<void**>(&item))) &&
+                item) {
+                PWSTR name = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEEDITING, &name)) && name) {
+                    path = name;
+                    CoTaskMemFree(name);
+                }
+                item->Release();
+            }
+            if (folder) folder->Release();
+            CoTaskMemFree(child);
+        }
+        fv->Release();
+    }
+    view->Release();
+    return path;
+}
+
 void ShellView::SelectPaths(const std::vector<std::wstring>& paths) {
-    if (paths.empty() || !browser_) return;
+    if (!browser_) return;
     IShellView* view = CurrentView();
     if (!view) {
         LogDbg(L"[sel] restore aborted: no current view (%d)", static_cast<int>(paths.size()));
+        return;
+    }
+    // 【空集合 = 清空选中】以前这里直接 return，于是自绘列表里取消选中之后 shell
+    // 仍保留旧选中 —— 接着按 Delete / Ctrl+C 作用的还是那一批文件，用户看到的
+    // 是"没选中的东西被删了"。SelectItem(nullptr, SVSI_DESELECTOTHERS) 是文档里
+    // 清空整个选中的写法（第二个参数是"对其余项做什么"，不是"对 nullptr 做什么"）。
+    if (paths.empty()) {
+        view->SelectItem(nullptr, SVSI_DESELECTOTHERS);
+        view->Release();
         return;
     }
     IFolderView* fv = nullptr;

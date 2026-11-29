@@ -82,6 +82,8 @@ related:
 - **修法**：补 `hotkey.set {command, key}` / `hotkey.clear {command}` 两条命令，
   内部走 `SetKeyForCommand`（它已经做了 `cfg_->Save()` + `Reload()`）。
   只读项说明文字随之改成指向真命令名。
+  > 2026-11-27 补记：`hotkey.set` / `hotkey.clear` / `hotkey.reset` 已实现
+  > （`src/app_commands_misc.cpp`），本条保留当时的发现原样，不代表现状。
 
 ### A5. 状态栏 AI chip 直调 `ToggleAiPeek()`
 

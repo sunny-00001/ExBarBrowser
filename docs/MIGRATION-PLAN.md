@@ -231,7 +231,7 @@ Netscape HTML 存储 + `EXBAR_*` 扩展属性、`BmkToggleBar` 显隐、空白�
 | M4 导航栏 | 组件化 + 自动补全 + 最近访问 + 排序/分组 | 保留既有 `nav_bar*`，新增 `SHAutoComplete`、最近访问下拉、视图菜单里的排序/分组 | 完成（未组件化） |
 | M5 状态栏 | 8 段 + 取数 + tooltip + 段配置 | 重写 `src/status_bar.cpp`（9 段，含眼睛/类型）+ `src/view_stats.*`（IFolderView2/IShellItem2）+ 右键段显隐 | 完成 |
 | M6 书签栏 | `platform/config/bookmarks` + 树 + Bar | `src/bookmarks.*`（Netscape + `EXBAR_*`）、`src/bookmark_bar.*`（图标/分类/溢出/菜单/拖入） | 完成 |
-| M7 管理器 | 快捷键管理器 + 命令面板 | `src/hotkey_manager.cpp`（范围筛选/改键/清除/恢复默认/冲突与未实现标记）+ 命令面板（自绘弹层） | 完成（导入导出未做） |
+| M7 管理器 | 快捷键管理器 + 命令面板 | `src/hotkey_manager.cpp`（范围筛选/改键/清除/恢复默认/冲突与未实现标记/撤销重做/JSON 导入导出）+ 命令面板（自绘弹层） | 完成 |
 
 ### 8.1 与规划的偏差
 

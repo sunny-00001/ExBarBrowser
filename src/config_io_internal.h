@@ -48,6 +48,16 @@ inline json::Value MakeIntArray(const std::vector<int>& items) {
     return a;
 }
 
+// 整数数组保位读取：越界项跳过，缺项保持调用方给的默认（列宽数组按下标对齐）。
+inline std::vector<int> ReadIntArray(const json::Value& root, const wchar_t* key) {
+    std::vector<int> out;
+    const json::Value* a = root.Find(key);
+    if (!a || !a->IsArray()) return out;
+    for (const auto& v : a->arr)
+        if (v.IsNumber()) out.push_back(static_cast<int>(v.num));
+    return out;
+}
+
 inline json::Value MakeTabMeta(const std::vector<TabMeta>& items) {
     json::Value a = json::Value::MakeArray();
     for (const auto& m : items) {
@@ -79,6 +89,34 @@ inline std::vector<TabMeta> ReadTabMeta(const json::Value& root) {
     return out;
 }
 
+// 视图模式每目录覆盖表：坏项跳过、档位夹取到 0..7（与 viewMode 同一域）。
+// 读写入口共用，避免 settings.json 与状态文件各写一份口径。
+inline std::vector<viewmodepolicy::DirRule> ReadViewModeRules(const json::Value& root) {
+    std::vector<viewmodepolicy::DirRule> out;
+    const json::Value* a = root.Find(L"viewModeRules");
+    if (!a || !a->IsArray()) return out;
+    for (const auto& v : a->arr) {
+        if (!v.IsObject()) continue;
+        viewmodepolicy::DirRule r;
+        r.path = v.GetStr(L"path");
+        r.mode = ClampInt(v.GetInt(L"mode", -1), 0, 7);
+        if (!r.path.empty()) out.push_back(std::move(r));
+    }
+    return out;
+}
+
+inline json::Value MakeViewModeRules(const std::vector<viewmodepolicy::DirRule>& rules) {
+    json::Value a = json::Value::MakeArray();
+    for (const auto& r : rules) {
+        if (r.path.empty()) continue;
+        json::Value o = json::Value::MakeObject();
+        o.Set(L"path", json::Value::MakeStr(r.path));
+        o.Set(L"mode", json::Value::MakeInt(r.mode));
+        a.arr.push_back(std::move(o));
+    }
+    return a;
+}
+
 inline std::vector<TabHistory> ReadTabHistories(const json::Value& root, const wchar_t* key) {
     std::vector<TabHistory> out;
     const json::Value* hist = root.Find(key);
@@ -106,5 +144,12 @@ inline json::Value MakeTabHistories(const std::vector<TabHistory>& list) {
     }
     return a;
 }
+
+// customList（自绘列头偏好）整块读写：字段多、各带夹取规则，实现单独一个 TU
+// （config_io_custom_list.cpp）。settings.json 里它是一个对象，这里进出都按对象。
+// 声明放这里而不是就地 inline：读端与写端必须共用同一份字段表，否则加字段时
+// 只改一侧会让"存进去的读不回来"。
+void ReadCustomList(const json::Value& cl, customlist::Prefs& p);
+json::Value WriteCustomList(const customlist::Prefs& p);
 
 }  // namespace configio

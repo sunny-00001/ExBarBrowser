@@ -145,6 +145,22 @@ void App::FocusCycle(int dir) {
             if (!p || !p->view || !p->view->hwnd()) return false;
             // 直接把焦点给那一栏的 ShellView —— 活动窗格会由 OnFocusMaybeChanged
             // 跟着焦点走（"激活哪个视图就哪个响应"），这里不重复切。
+            //
+            // 【自绘层可见时必须给自绘层】自绘文件列表是 view->hwnd() 的**子窗口**，
+            // 盖在 shell 视图上面；焦点给容器（或容器里那个被盖住的 shell 视图）时
+            // WM_KEYDOWN 全发给看不见的窗口 ⇒ F6 之后方向键/字母/空格全打空，
+            // 用户得再点一下列表才"活过来"（§13 N5）。判据与 App::FocusActiveView
+            // 同一套（可见才改道），但这里必须按**这一栏**判，不能复用
+            // FocusActiveView —— 它只认活动窗格，而 F6 可能正走向非活动窗格。
+            // 顺带：state.focus 仍报 file_view_*，因为 FocusPaneOf 判的是
+            // IsChild(view->hwnd(), focus)，自绘层的父窗口正是容器。
+            if (p->customView) {
+                HWND cv = p->customView->hwnd();
+                if (cv && IsWindow(cv) && IsWindowVisible(cv)) {
+                    SetFocus(cv);
+                    return true;
+                }
+            }
             SetFocus(p->view->hwnd());
             return true;
         }

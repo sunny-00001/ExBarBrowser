@@ -3,7 +3,7 @@
 // 【为什么从 settings.json 拆出来】这四份是程序接管、随浏览高频写的状态；
 // settings.json 是低频改、人工可读的偏好。以前混在一个文件里，改一个栏显隐
 // 就会把整份会话历史重写一遍，而且任何一处解析失败都要禁止整份写盘
-// （连带 recentPaths / sessionPaths / hotkeyOverrides 全丢）。
+// （连带 recentPaths / sessionPaths 全丢）。
 // 分开后：坏一份状态文件只影响它自己，偏好照常读写。
 //
 // 【读的口径】文件不存在 = 新装，保留内存默认值；文件存在但解析失败 =
@@ -117,11 +117,9 @@ void Config::LoadStateFiles() {
             s_.searchRange = searchscope::RangeSupported(r96) ? r96 : searchscope::kDefaultRange;
         }
         s_.searchRangePath = r.GetStr(L"searchRangePath");
-        if (const json::Value* hk = r.Find(L"hotkeys"); hk && hk->IsObject()) {
-            s_.hotkeyOverrides.clear();
-            for (const auto& kv : hk->obj)
-                if (kv.second.IsString()) s_.hotkeyOverrides.emplace_back(kv.first, kv.second.str);
-        }
+        // 【旧字段 hotkeys 不再读】键位规则现在只有 data/keymap.json 一份
+        // （见 keymap.h）。老版本把用户改动存在这里，读进来会与 keymap.json
+        // 打架；下一次写盘时这一整段自然消失（我们不再写它）。
     }
     if (json::Value r; ReadOne(WindowPath(), L"window.json", &r)) {
         // 与旧 settings.json 同一套钳制：配置可能被手改或写坏，荒谬值会
@@ -159,9 +157,6 @@ bool Config::SaveStateFiles() const {
     tabs.Set(L"statusSegs", configio::MakeIntArray(s_.statusSegs));
     tabs.Set(L"searchRange", json::Value::MakeInt(s_.searchRange));
     tabs.Set(L"searchRangePath", json::Value::MakeStr(s_.searchRangePath));
-    json::Value hk = json::Value::MakeObject();
-    for (const auto& kv : s_.hotkeyOverrides) hk.Set(kv.first, json::Value::MakeStr(kv.second));
-    tabs.Set(L"hotkeys", hk);
 
     json::Value window = json::Value::MakeObject();
     window.Set(L"valid", json::Value::MakeBool(s_.hasGeometry));

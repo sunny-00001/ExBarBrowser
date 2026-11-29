@@ -95,6 +95,7 @@ const Alias kAliases[] = {
     {L"NavRefresh",      L"nav.refresh"},
     {L"NavHome",         L"nav.home"},
     {L"NavViewMenu",     L"nav.viewmenu"},
+    {L"NavGo",           L"nav.go"},
 
     // --- Path（group=Path）：写剪贴板 ---
     {L"PathCopy",        L"path.copy"},
@@ -212,6 +213,7 @@ const Alias kAliases[] = {
     {L"BmkDedupe",         L"bmk.dedupe"},
     {L"BmkMove",           L"bmk.move"},
     {L"BmkList",           L"bmk.list"},
+    {L"BmkOpenAll",        L"bmk.open.all"},
     {L"BmkFocus",          L"bmk.focus"},
     // 全量覆盖 Batch 2：书签文件 IO 与带参外部/剪贴板入口。
     {L"BmkImport",         L"bmk.import"},

@@ -1,4 +1,10 @@
 // 工具提示宿主实现（唯一）。见 tooltip_host.h。
+//
+// 【TTTOOLINFOW 的 cbSize 必须是 V1】实测把 cbSize 填成 sizeof(TTTOOLINFOW)
+// （ mingw 头里是 72 字节，带 lParam/lpReserved 的 V3）时，TTM_ADDTOOLW /
+// TTM_DELTOOLW / TTM_NEWTOOLRECT 全部静默返回 FALSE —— 工具一条都没登记，
+// 表现就是"所有 tooltip 永远不出现"。改成 TTTOOLINFOW_V1_SIZE（56）后
+// 三条消息都成功。我们只用到 lpszText 以前的字段，V1 完全够。
 #include "tooltip_host.h"
 
 #include <commctrl.h>
@@ -57,7 +63,7 @@ void TooltipHost::MoveTools(const std::vector<RECT>& rects) {
     if (!tip_) return;
     for (size_t i = 0; i < ids_.size() && i < rects.size(); ++i) {
         TTTOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
+        ti.cbSize = TTTOOLINFOW_V1_SIZE;
         ti.hwnd = owner_;
         ti.uId = ids_[i];
         ti.rect = rects[i];
@@ -69,7 +75,7 @@ void TooltipHost::Clear() {
     if (!tip_) return;
     for (UINT_PTR id : ids_) {
         TTTOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
+        ti.cbSize = TTTOOLINFOW_V1_SIZE;
         ti.hwnd = owner_;
         ti.uId = id;
         SendMessageW(tip_, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
@@ -110,7 +116,7 @@ void TooltipHost::SetTools(const std::vector<Item>& items) {
         if (it.text.empty()) continue;
         const UINT_PTR id = static_cast<UINT_PTR>(ids_.size() + 1);
         TTTOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
+        ti.cbSize = TTTOOLINFOW_V1_SIZE;
         ti.uFlags = TTF_SUBCLASS;
         ti.hwnd = owner_;
         ti.uId = id;

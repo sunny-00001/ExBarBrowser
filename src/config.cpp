@@ -218,34 +218,3 @@ void Config::GetTabMeta(const std::wstring& path, std::wstring* alias, int* colo
         return;
     }
 }
-
-void Config::SetHotkeyOverride(const std::wstring& setting, const std::wstring& key) {
-    for (auto& kv : s_.hotkeyOverrides) {
-        if (kv.first == setting) {
-            kv.second = key;
-            return;
-        }
-    }
-    s_.hotkeyOverrides.emplace_back(setting, key);
-}
-
-void Config::ClearHotkeyOverride(const std::wstring& setting) {
-    s_.hotkeyOverrides.erase(
-        std::remove_if(s_.hotkeyOverrides.begin(), s_.hotkeyOverrides.end(),
-                       [&setting](const std::pair<std::wstring, std::wstring>& kv) {
-                           return kv.first == setting;
-                       }),
-        s_.hotkeyOverrides.end());
-}
-
-std::wstring Config::HotkeyOverride(const std::wstring& setting) const {
-    for (const auto& kv : s_.hotkeyOverrides)
-        if (kv.first == setting) return kv.second;
-    return std::wstring();
-}
-
-bool Config::HasHotkeyOverride(const std::wstring& setting) const {
-    for (const auto& kv : s_.hotkeyOverrides)
-        if (kv.first == setting) return true;
-    return false;
-}

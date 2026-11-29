@@ -2,6 +2,7 @@
 
 #include "identity.h"
 #include "platform_win.h"
+#include "theme.h"   // SurfaceBackgroundFill：弹层底色判据（深色纯黑遮罩 / 浅色自绘材质）
 #include "ui_draw.h"
 
 namespace aiui {
@@ -120,6 +121,14 @@ void StatusPeek::Create(HWND owner, const Theme* theme) {
     hwnd_ = win::CreatePopup(id::kAiStatusPeekClass, owner_, this,
                              WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                              WS_POPUP, 0, 0, 1, 1, nullptr);
+    // 弹层材质：档位直达（mica→MAINWINDOW(2) / acrylic→TRANSIENTWINDOW(3)，实测两档
+    // 在 WS_POPUP 上均有效，见 common.h）。深色整客户区延伸 + 底色刷纯黑 = 透出真材质。
+    if (hwnd_ && theme_) {
+        // 深色登记必须先于材质：DWM 依此决定材质深浅，漏登记会把弹层判成浅色窗。
+        ApplyDarkTitleBar(hwnd_, theme_->dark);
+        AllowDarkForWindow(hwnd_, theme_->dark);
+        ApplyBackdrop(hwnd_, CurrentBackdropKind(), theme_->dark);
+    }
 }
 
 void StatusPeek::Destroy() {
@@ -159,6 +168,11 @@ void StatusPeek::Show(const AiPeekView& view, const RECT& anchorScreen) {
     SetWindowPos(hwnd_, HWND_TOP, win.left, win.top, win.right - win.left,
                  win.bottom - win.top,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // 圆角裁剪：材质态下客户区是整块材质，用 region 把四角裁掉（否则方角）。
+    // 非材质态也裁 —— 面板本来就是圆角画的，两条路径形状一致。
+    if (theme_)
+        ui::ApplyRoundRegion(hwnd_, win.right - win.left, win.bottom - win.top,
+                             theme_->radiusPopup());
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
 
@@ -225,14 +239,19 @@ LRESULT StatusPeek::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 void StatusPeek::Paint(HWND h) {
     if (!theme_) return;
-    ui::PaintBuffered(h, theme_->barAlt, [&](HDC dc, const RECT&) {
+    // 弹层底色走 SurfaceBackgroundFill：材质开（只可能出现在深色）= 纯黑遮罩
+    // （透出真 DWM 材质）；否则就是 theme_->editBg 实色（与输入框同一档"浮起"）。
+    // 面板本身的圆角底板仍用不透明实色（它压在材质上，边界清晰）。
+    ui::PaintBuffered(h, SurfaceBackgroundFill(*theme_, theme_->editBg), [&](HDC dc, const RECT&) {
         RECT rc{};
         GetClientRect(h, &rc);
         const COLORREF bg = ui::MixColor(theme_->bg, theme_->text, 6);
         const COLORREF fg = ui::EnsureContrast(theme_->text, bg, 4.5);
         const COLORREF dim = ui::MixColor(fg, bg, 58);
-        ui::FillRectColor(dc, rc, bg);
-        ui::FrameRectColor(dc, rc, theme_->panelBorder);
+        // 材质态下**不铺**不透明圆角底板 —— 那块实色会把材质整个盖住。
+        // 圆角由窗口 region 裁（见 Show 里的 ApplyRoundRegion），边界照旧描一圈。
+        if (!BackdropVisible()) ui::FillRound(dc, rc, bg, theme_->radiusPopup());
+        ui::FrameRoundColor(dc, rc, theme_->radiusPopup(), theme_->panelBorder);
 
         COLORREF accent = theme_->accent;
         if (view_.tone == AiPeekTone::Error) accent = theme_->danger;
@@ -262,11 +281,11 @@ void StatusPeek::Paint(HWND h) {
             ui::DrawTextRow(dc, theme_->font, view_.detail, detail, dim, fmt);
         }
 
-        ui::FrameRectColor(dc, rects_.openButton, theme_->accent);
+        ui::FrameRoundColor(dc, rects_.openButton, theme_->radiusBtn(), theme_->accent);
         ui::DrawTextRow(dc, theme_->font, L"打开对话", rects_.openButton, fg,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         if (view_.canUndo) {
-            ui::FrameRectColor(dc, rects_.undoButton, theme_->line);
+            ui::FrameRoundColor(dc, rects_.undoButton, theme_->radiusBtn(), theme_->line);
             ui::DrawTextRow(dc, theme_->font, L"撤销", rects_.undoButton, fg,
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }

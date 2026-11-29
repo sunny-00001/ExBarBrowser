@@ -54,8 +54,11 @@ inline std::wstring Normalize(std::wstring p) {
 //   · 剥掉一层配对的引号（' 或 "）—— "复制为路径"带进来的
 //   · 正斜杠转反斜杠、去多余尾斜杠 —— Normalize 的既有规则
 // 不做的：不展开环境变量（那是 Win32，留在调用方）、不做大小写变换（会改显示名）、
-// 不猜相对路径（相对路径的基准是 CWD，属于调用方的语境）。
-inline std::wstring FromUserText(std::wstring s) {
+// 不猜相对路径（基准目录属于调用方的语境，见下面的 ResolveRelative）。
+// 只 trim + 剥一层配对引号，**不做 Normalize**（正斜杠不转反斜杠）。
+// 命令/URL 专用：FromUserText 的 Normalize 会把 `https://x` 变成 `https:\\x`、
+// 把 `cmd /c` 变成 `cmd \c`，命令语义就此丢失。路径走 FromUserText，命令走这里。
+inline std::wstring FromUserTextRaw(std::wstring s) {
     auto isPad = [](wchar_t c) {
         return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'\u3000';
     };
@@ -69,8 +72,100 @@ inline std::wstring FromUserText(std::wstring s) {
     // 继续剥更诚实（继续剥会把真正的怪路径改成"看起来能走"的样子）。
     if (s.size() >= 2 && (s.front() == L'"' || s.front() == L'\'') && s.back() == s.front())
         s = s.substr(1, s.size() - 2);
+    return s;
+}
 
-    return Normalize(s);
+inline std::wstring FromUserText(std::wstring s) {
+    return Normalize(FromUserTextRaw(std::move(s)));
+}
+
+// 相对路径解析：把用户输入的相对写法按 base 展开成绝对路径。
+//
+// 【为什么单独一个函数】FromUserText 刻意"不猜相对路径"（它没有基准目录），
+// 而地址栏有：base 就是当前目录。把基准作为参数显式传进来，本函数仍是纯字符串
+// 语义（可单测），也不污染命令行 / 剪贴板那些没有基准的调用方。
+//
+// 规则（词法解析，不碰 shell）：
+//   · 绝对输入原样返回：任何 X: 前缀（含 X:\...）、UNC \\server\share、命名空间
+//   · 前导单反斜杠 "\Windows" = 当前盘根下的 Windows（Explorer 语义）
+//   · "." 段丢弃；".." 段回退一段，盘根 / 共享根处截断（不会越过根）
+//   · base 不是可分段的文件系统路径时原样返回输入，交给调用方按原语义处理
+inline std::wstring ResolveRelative(const std::wstring& base, const std::wstring& input) {
+    if (input.empty()) return input;
+    const std::wstring s = Normalize(input);
+    if (IsNamespace(s)) return s;
+
+    auto hasDrive = [](const std::wstring& p) {
+        if (p.size() < 2 || p[1] != L':') return false;
+        const wchar_t c = p[0];
+        return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
+    };
+    if (hasDrive(s) || s.rfind(L"\\\\", 0) == 0) return s;  // 绝对路径
+
+    if (base.empty() || IsNamespace(base)) return s;
+    const std::wstring b = Normalize(base);
+    const bool baseDrive = hasDrive(b);
+    const bool baseUnc = b.rfind(L"\\\\", 0) == 0;
+    if (!baseDrive && !baseUnc) return s;
+
+    std::wstring root;
+    size_t keep = 0;  // b 中属于根的字节数，其后才是可回退的段
+    if (baseDrive) {
+        root = b.size() >= 3 ? b.substr(0, 3) : b + L'\\';  // "C:\"
+        keep = 3;
+    } else {
+        const size_t first = b.find(L'\\', 2);
+        if (first == std::wstring::npos) return s;  // "\\server" 不是有效基准
+        const size_t second = b.find(L'\\', first + 1);
+        if (second == std::wstring::npos) {
+            root = b;            // "\\server\share" 自身就是根
+            keep = b.size();
+        } else {
+            root = b.substr(0, second);
+            keep = second;
+        }
+    }
+
+    // 前导单反斜杠：当前盘根下的绝对路径（不是相对 base 的子路径）。
+    // 盘根 "C:\" 自带尾斜杠；UNC 共享根 "\\srv\share" 没有，先补再拼。
+    if (s.front() == L'\\' && (s.size() < 2 || s[1] != L'\\')) {
+        std::wstring out = root;
+        if (out.back() != L'\\') out += L'\\';
+        return Normalize(out + s.substr(1));
+    }
+
+    // base 去掉根之后的段栈
+    std::vector<std::wstring> segs;
+    for (size_t i = keep; i < b.size();) {
+        const size_t j = b.find(L'\\', i);
+        const size_t end = (j == std::wstring::npos) ? b.size() : j;
+        if (end > i) segs.push_back(b.substr(i, end - i));
+        if (j == std::wstring::npos) break;
+        i = j + 1;
+    }
+    // 输入段逐个入栈：. 跳过，.. 出栈（空栈即停在根），其余压栈
+    for (size_t i = 0; i < s.size();) {
+        const size_t j = s.find(L'\\', i);
+        const size_t end = (j == std::wstring::npos) ? s.size() : j;
+        if (end > i) {
+            const std::wstring seg = s.substr(i, end - i);
+            if (seg == L"..") {
+                if (!segs.empty()) segs.pop_back();
+            } else if (seg != L".") {
+                segs.push_back(seg);
+            }
+        }
+        if (j == std::wstring::npos) break;
+        i = j + 1;
+    }
+
+    std::wstring out = root;
+    for (size_t k = 0; k < segs.size(); ++k) {
+        // 盘根 "C:\" 自带尾斜杠；UNC 共享根 "\\srv\share" 没有，首段前要补。
+        if (k || out.back() != L'\\') out += L'\\';
+        out += segs[static_cast<size_t>(k)];
+    }
+    return out;
 }
 
 // 上一级目录。命名空间、盘符根、UNC 根返回空串 —— "有没有去处"由 UpTarget 统一

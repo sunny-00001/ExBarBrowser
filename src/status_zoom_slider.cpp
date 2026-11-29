@@ -120,12 +120,12 @@ int StatusZoomSlider::IndexFromX(int x) const {
 
 void StatusZoomSlider::Paint(HWND h) {
     if (!theme_) return;
-    ui::PaintBuffered(h, theme_->bar, [&](HDC mem, const RECT& rc) {
+    ui::PaintBuffered(h, BarBackgroundFill(*theme_), [&](HDC mem, const RECT& rc) {
         const RECT tr = TrackRect();
         if (tr.right <= tr.left) return;
-        // 槽底用 **line（分隔线色）**，不用 bg / barAlt。
+        // 槽底用 **line（分隔线色）**，不用 bg / editBg。
         //
-        // 【为什么】深浅两套调色板里 bar 与 bg 都是 viewBg（同一令牌）——
+        // 【为什么】深浅两套调色板里栏位底与内容底都是 viewBg（同一令牌）——
         // 用它们画槽，槽就与状态栏底**完全同色**，等于没画（实测：整条轨道
         // 隐形，只剩一个蓝点漂在栏里）。line 在深色下 0x3F3F3F、浅色下
         // 0xD0D0D0，两套都从底色里分得出来。

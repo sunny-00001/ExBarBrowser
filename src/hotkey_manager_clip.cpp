@@ -7,13 +7,16 @@
 //   · 本文件          —— **数据的搬运**（撤销栈的推入/回放、剪贴板的序列化）
 // 混在一起时，改一个"导出格式"要动那个每帧都在跑命中判定的翻译单元。
 //
-// 【撤销为什么必须存在】改键直接落盘（settings.json）。一次误点就覆盖掉用户
-// 用了半年的键位，而"还原此项默认"只对**有覆盖项**的行有效 —— 覆盖掉一个
-// 原本是默认的键之后，想回到"刚才那样"没有任何路径。撤销栈补的就是这条路。
+// 【撤销为什么必须存在】改键直接落盘（data/keymap.json）。一次误点就覆盖掉用户
+// 用了半年的键位，而"还原此项默认"只对**改过**的行有效 —— 覆盖掉一个原本是
+// 出厂的键之后，想回到"刚才那样"没有任何路径。撤销栈补的就是这条路。
 #include "hotkey_manager.h"
 
+#include "chord.h"
 #include "clipboard.h"
+#include "commands.h"
 #include "json.h"
+#include "key_binding.h"
 #include "str.h"
 
 // ---------------------------------------------------------------- 撤销 / 重做
@@ -28,22 +31,24 @@ void HotkeyManager::PushUndo(const UndoStep& step) {
 
 void HotkeyManager::ApplyUndoStep(const UndoStep& step, bool forward) {
     // forward=true → 应用 newKey（重做）；false → 回到 oldKey（撤销）。
-    // oldKey/newKey 为空 = 该侧"没有覆盖项"，要删而不是写成空串。
+    // oldKey/newKey 为空 = 该侧"就是出厂值"，要还原而不是写成空串。
     const std::wstring& target = forward ? step.newKey : step.oldKey;
-    std::wstring command;
-    for (const Row& r : rows_) {
-        if (r.src.setting == step.setting) {
-            command = r.src.command;
-            break;
-        }
+    if (step.sequence) {
+        // 序列键按 command 回放：那侧没有序列 = 删掉，有 = 写回当时的 seq 文本。
+        // 不能用 setting（"sequence:g g"）—— 编辑后文本就变了。
+        if (target.empty()) router_->RemoveSequence(step.command);
+        else router_->SetSequence(step.command, target);
+        return;
     }
-    if (command.empty()) return;
+    // 按 setting 回放（不能按 command：一个 command 可能绑多条 setting，
+    // 按 command 会把撤销写到另一条上）。setting 不存在时静默跳过 ——
+    // 撤销栈里记的是本会话见过的 setting，正常情况下不会消失。
     if (target.empty()) {
-        router_->ResetKeyForCommand(command);   // 删覆盖项 → 回落到默认
+        router_->ResetKeyForSetting(step.setting);           // 还原出厂键
     } else if (target == kHotkeyDisabled) {
-        router_->SetKeyForCommand(command, std::wstring());   // 空串 = 写解绑哨兵
+        router_->SetKeyForSetting(step.setting, std::wstring());  // 空串 = 写解绑哨兵
     } else {
-        router_->SetKeyForCommand(command, target);
+        router_->SetKeyForSetting(step.setting, target);
     }
 }
 
@@ -110,25 +115,32 @@ void HotkeyManager::CopySelectedIds() {
                                    : (L"已复制 " + std::to_wstring(settings.size()) + L" 条命令 id"));
 }
 
-void HotkeyManager::ExportToClipboard() {
-    // 导出格式与 settings.json 的 hotkeys 段同构：{"setting": "key", ...}。
+std::wstring HotkeyManager::BuildExportJsonText(int* count) {
+    // 导出格式与 data/keymap.json 的 hotkeys 段同构：{"setting": "key", ...}。
     //
     // 【为什么不导出自定义格式】导入方（可能是另一台机器、也可能是 AI）
-    // 只要认识 settings.json 就够了。自定义格式会多一层"还得写个转换器"。
+    // 只要认识 keymap.json 就够了。自定义格式会多一层"还得写个转换器"。
     json::Value root = json::Value::MakeObject();
     int n = 0;
     for (const Row& r : rows_) {
         if (!r.custom && !r.unbound) continue;
-        // unbound 导出成哨兵 "-"，与配置里的存法一致 —— 否则导入后
-        // "已解绑"会变成"没有这一项"，语义反了。
+        // unbound 导出成哨兵 "-"，与文件里的存法一致 —— 否则导入后
+        // "已解绑"会变成"没有键"，语义反了。
         root.Set(r.src.setting, json::Value::MakeStr(r.unbound ? kHotkeyDisabled : r.src.key));
         ++n;
     }
+    if (count) *count = n;
+    if (n == 0) return std::wstring();
+    return json::Stringify(root, 2);
+}
+
+void HotkeyManager::ExportToClipboard() {
+    int n = 0;
+    const std::wstring text = BuildExportJsonText(&n);
     if (n == 0) {
         SetStatus(L"没有自定义键位可导出", true);
         return;
     }
-    const std::wstring text = json::Stringify(root, 2);
     if (!SetClipboardText(hwnd_, text)) {
         SetStatus(L"导出失败：剪贴板被占用", true);
         return;
@@ -136,16 +148,11 @@ void HotkeyManager::ExportToClipboard() {
     SetStatus(L"已导出 " + std::to_wstring(n) + L" 条自定义键位到剪贴板（JSON）");
 }
 
-void HotkeyManager::ImportFromClipboard() {
-    const std::wstring text = GetClipboardText(hwnd_);
-    if (str::Trim(text).empty()) {
-        SetStatus(L"剪贴板里没有文本可导入", true);
-        return;
-    }
+void HotkeyManager::ApplyImportText(const std::wstring& text) {
     json::Value root;
     std::wstring err;
     if (!json::Parse(text, root, &err) || !root.IsObject()) {
-        SetStatus(L"导入失败：剪贴板内容不是 JSON 对象" +
+        SetStatus(L"导入失败：内容不是 JSON 对象" +
                       (err.empty() ? std::wstring() : (L"（" + err + L"）")),
                   true);
         return;
@@ -166,29 +173,45 @@ void HotkeyManager::ImportFromClipboard() {
                 ++skipped;
                 continue;
             }
-            std::wstring command;
+            const Row* srcRow = nullptr;
             std::wstring oldKey;
-            bool hadOverride = false;
             for (const Row& r : rows_) {
                 if (r.src.setting != kv.first) continue;
-                command = r.src.command;
-                hadOverride = r.custom || r.unbound;
-                oldKey = r.custom ? r.src.key : (r.unbound ? std::wstring(kHotkeyDisabled)
-                                                           : std::wstring());
+                srcRow = &r;
+                // 空 = 这一条本来就是出厂值（撤销时按"还原出厂"处理）。
+                oldKey = r.unbound ? std::wstring(kHotkeyDisabled)
+                                   : (r.custom ? r.src.key : std::wstring());
                 break;
             }
-            if (command.empty()) {
+            if (!srcRow) {
                 ++skipped;
                 continue;
             }
-            const bool ok = (kv.second.str == kHotkeyDisabled)
-                                ? router_->SetKeyForCommand(command, std::wstring())
-                                : router_->SetKeyForCommand(command, kv.second.str);
+            // 与手工改键同一套校验：手工路径会拒保留键、未实现命令、带必填参数
+            // 的命令（见 BeginCapture/CommitCapture），导入不能绕过这道门 ——
+            // 否则一份 JSON 就能往 keymap.json 里塞进按不出来的哑键。
+            const std::wstring& imported = kv.second.str;
+            if (imported != kHotkeyDisabled) {
+                KeyChord c;
+                if (!chord::Parse(imported, &c) || chord::IsReserved(c)) {
+                    ++skipped;
+                    continue;
+                }
+                std::wstring name, arg;
+                SplitCommandSpec(srcRow->src.command, &name, &arg);
+                const CommandDef* def = FindCommand(name);
+                if (!def || !def->implemented || keybinding::ActingWithoutArgs(*def, arg)) {
+                    ++skipped;
+                    continue;
+                }
+            }
+            // 按 setting 写：导入文件里每条的 key 就是 setting，直接精确落位。
+            const bool ok = router_->SetKeyForSetting(kv.first, imported);
             if (!ok) {
                 ++skipped;
                 continue;
             }
-            PushUndo({kv.first, hadOverride ? oldKey : std::wstring(), kv.second.str});
+            PushUndo({kv.first, oldKey, kv.second.str});
             ++applied;
         }
     }   // BatchScope 析构 → 落盘 + Reload 一次
@@ -196,12 +219,23 @@ void HotkeyManager::ImportFromClipboard() {
     RebuildGroups();
     Refilter();
     Layout();
-    if (applied == 0) {
-        SetStatus(L"导入失败：没有一条能应用（键位表里没有这些 setting）", true);
+    if (router_->LastWriteFailed()) {
+        SetStatus(L"导入完成但写盘失败：改动只在本次会话有效，重启会丢", true);
+    } else if (applied == 0) {
+        SetStatus(L"导入失败：没有一条能应用（未知 setting，或键位非法/被占用/命令不可绑）", true);
     } else if (skipped) {
         SetStatus(L"已导入 " + std::to_wstring(applied) + L" 条，跳过 " +
-                  std::to_wstring(skipped) + L" 条（未知 setting 或格式不对）");
+                  std::to_wstring(skipped) + L" 条（未知 setting 或键位不合法）");
     } else {
         SetStatus(L"已导入 " + std::to_wstring(applied) + L" 条键位");
     }
+}
+
+void HotkeyManager::ImportFromClipboard() {
+    const std::wstring text = GetClipboardText(hwnd_);
+    if (str::Trim(text).empty()) {
+        SetStatus(L"剪贴板里没有文本可导入", true);
+        return;
+    }
+    ApplyImportText(text);
 }

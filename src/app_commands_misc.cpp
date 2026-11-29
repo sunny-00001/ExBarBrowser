@@ -6,7 +6,7 @@
 #include "app_commands.h"
 #include "config_apply.h"   // 设置项 -> 落地动作的判据表（纯函数，可单测）
 #include "hotkey_manager.h"
-#include "key_preset.h"
+#include "mouse_rules.h"    // mouse.rule.* 的规则结构与目标/按键/触发反查
 #include "bookmarks.h"
 #include "icon_resolve.h"
 #include "prompt.h"      // PromptText：命名会话保存时要人名（人侧无参调用）
@@ -79,6 +79,95 @@ void App::RegisterMiscCommands() {
         DestroyWindow(hwnd_);
         return true;
     });
+    // 键位表编辑能力（2026-11-28）：与快捷键管理器窗口共用同一套 InputRouter 落盘
+    // 实现 —— 这里只补机器侧入口，不重写任何写盘逻辑（严禁重复造轮子）。
+    // 单项还原：hotkey.reset 是全量，这条只把首个绑定该命令的 setting 复位。
+    reg(CmdId::HotkeyResetOne, [this](const Args& args) {
+        const std::wstring cmd = args.Str(L"command");
+        if (cmd.empty()) return false;
+        if (!input_.ResetKeyForCommand(cmd)) {
+            CommandBus::Get().NoteFailure(L"命令不存在或没有可还原的键：" + cmd);
+            return false;
+        }
+        hotkeyManager_.OnKeymapChangedExternally();
+        if (input_.LastWriteFailed()) {
+            CommandBus::Get().NoteFailure(L"键位已还原，但写盘失败");
+            return false;
+        }
+        return true;
+    });
+    reg(CmdId::SeqSet, [this](const Args& args) {
+        const std::wstring cmd = args.Str(L"command");
+        const std::wstring seq = args.Str(L"seq");
+        if (cmd.empty() || seq.empty()) return false;
+        if (!FindCommand(cmd)) {
+            CommandBus::Get().NoteFailure(L"未知命令：" + cmd);
+            return false;
+        }
+        if (!input_.SetSequence(cmd, seq)) {
+            CommandBus::Get().NoteFailure(L"序列无效：" + seq);
+            return false;
+        }
+        hotkeyManager_.OnKeymapChangedExternally();
+        return true;
+    });
+    reg(CmdId::SeqRemove, [this](const Args& args) {
+        const std::wstring cmd = args.Str(L"command");
+        if (cmd.empty()) return false;
+        if (!input_.RemoveSequence(cmd)) {
+            CommandBus::Get().NoteFailure(L"没有这条序列：" + cmd);
+            return false;
+        }
+        hotkeyManager_.OnKeymapChangedExternally();
+        return true;
+    });
+    // 鼠标规则：target/button/trigger 用 id（与 mouse.json 同一口径），
+    // 非法 id 靠 name→id 往返校验（Name 对未知值给默认值，不能只看非空）。
+    auto validGesture = [](int target, int button, int trigger) {
+        return MouseTargetFromName(MouseTargetName(target)) == target &&
+               MouseButtonFromName(MouseButtonName(button)) == button &&
+               MouseTriggerFromName(MouseTriggerName(trigger)) == trigger;
+    };
+    reg(CmdId::MouseRuleSet, [this, validGesture](const Args& args) {
+        const int target = args.Int(L"target", -1);
+        const int button = args.Int(L"button", -1);
+        const int trigger = args.Int(L"trigger", -1);
+        const int mods = args.Int(L"mods", -1);
+        const std::wstring cmd = args.Str(L"command");
+        if (!validGesture(target, button, trigger) || mods < 0 || mods > 7 || cmd.empty()) {
+            CommandBus::Get().NoteFailure(L"鼠标规则参数非法");
+            return false;
+        }
+        if (!FindCommand(cmd)) {
+            CommandBus::Get().NoteFailure(L"未知命令：" + cmd);
+            return false;
+        }
+        MouseRule r;
+        r.target = target; r.button = button; r.trigger = trigger; r.mods = mods;
+        r.action = L"command"; r.command = cmd;
+        if (!input_.AddMouseRule(r)) {
+            CommandBus::Get().NoteFailure(L"鼠标规则未被接受（可能被内置规则占用）");
+            return false;
+        }
+        hotkeyManager_.OnKeymapChangedExternally();
+        return true;
+    });
+    reg(CmdId::MouseRuleRemove, [this, validGesture](const Args& args) {
+        const int target = args.Int(L"target", -1);
+        const int button = args.Int(L"button", -1);
+        const int trigger = args.Int(L"trigger", -1);
+        const int mods = args.Int(L"mods", -1);
+        if (!validGesture(target, button, trigger) || mods < 0 || mods > 7) {
+            CommandBus::Get().NoteFailure(L"鼠标规则参数非法");
+            return false;
+        }
+        if (!input_.RemoveMouseRule(target, button, trigger, mods)) {
+            CommandBus::Get().NoteFailure(L"没有这条鼠标规则");
+            return false;
+        }
+        hotkeyManager_.OnKeymapChangedExternally();
+        return true;
+    });
     // AI peek 开合（§2b A5）：状态栏 AI chip 的机器等价。ToggleAiPeek 里
     // ConsumeAiUnread（清未读）与开合是同一个动作的两面，不拆开。
     reg(CmdId::WinAiPeek, [this](const Args&) {
@@ -105,19 +194,19 @@ void App::RegisterMiscCommands() {
         return true;
     });
     // ---- 键位改绑（hotkey.*：热键管理器窗口的机器等价）----
-    // 以前改键是人独占：config.set 的 hotkeys 项只读、管理器窗口要鼠标点。
-    // 三条命令复用 SetKeyForCommand 的同一套语义（覆盖表 + Save + Reload），
-    // 于是"AI 改的"与"人在管理器里改的"落在同一份覆盖表上（R19 同源）。
+    // 以前改键是人独占：管理器窗口要鼠标点。三条命令复用 SetKeyForCommand
+    // 的同一套语义（改内存表 + 写回 keymap.json + Reload），于是"AI 改的"与
+    // "人在管理器里改的"落在**同一个文件**上（R19 同源）。
     reg(CmdId::HotkeySet, [this](const Args& args) {
         const std::wstring cmd = args.Str(L"command");
         const std::wstring key = args.Str(L"key");
         if (cmd.empty() || key.empty()) return false;
-        // 序列键拒绝：它们的状态机在 InputRouter 里没有热键那样的单键覆盖语义
+        // 序列键拒绝：它们的状态机在 InputRouter 里没有热键那样的单键语义
         //（与热键管理器窗口同一条规则），错绑会把序列搞成"按不出"的哑键。
         for (const auto& r : input_.Rows()) {
             if (!r.isSequence) continue;
             if (str::IEquals(r.command, cmd)) {
-                CommandBus::Get().NoteFailure(L"序列键请在 keymap.json 中编辑");
+                CommandBus::Get().NoteFailure(L"序列键请在 data/keymap.json 的 sequences 中编辑");
                 return false;
             }
         }
@@ -132,7 +221,7 @@ void App::RegisterMiscCommands() {
     reg(CmdId::HotkeyClear, [this](const Args& args) {
         const std::wstring cmd = args.Str(L"command");
         if (cmd.empty()) return false;
-        // key 传空串 = SetKeyForCommand 的"显式解绑"（写哨兵，回落到默认表）。
+        // key 传空串 = SetKeyForCommand 的"显式解绑"（写哨兵 "-"）。
         if (!input_.SetKeyForCommand(cmd, std::wstring())) {
             CommandBus::Get().NoteFailure(L"命令不存在或没有可解绑的键：" + cmd);
             return false;
@@ -141,58 +230,13 @@ void App::RegisterMiscCommands() {
         return true;
     });
     reg(CmdId::HotkeyReset, [this](const Args&) {
-        input_.ResetDefaults();   // 清全部覆盖 + Save + Reload（唯一实现）
+        input_.ResetDefaults();   // 全部组合键回到出厂 + 写回 keymap.json（唯一实现）
         hotkeyManager_.OnKeymapChangedExternally();
-        return true;
-    });
-    // ---- 键位方案预设 ----
-    //
-    // 【list 是只读查询】返回 [{id,name,desc,count}]。AI 要先查 id 才能 apply ——
-    // 让它猜 id 是最坏的设计（猜错就套用了别的方案，而键位确实变了，
-    // 用户很难发现变的不是他点的那个）。
-    regR(CmdId::HotkeyPresetList, [](const Args&, json::Value* out) {
-        if (!out) return false;
-        const auto all = keypreset::LoadFromRoot(Config::Get().RootDir());
-        json::Value arr = json::Value::MakeArray();
-        for (const auto& p : all) {
-            json::Value one = json::Value::MakeObject();
-            one.Set(L"id", json::Value::MakeStr(p.id));
-            one.Set(L"name", json::Value::MakeStr(p.name));
-            one.Set(L"desc", json::Value::MakeStr(p.desc));
-            // entries = 这个方案改几条。0 有意义（"程序默认"就是 0 条）。
-            one.Set(L"entries", json::Value::MakeInt(static_cast<int>(p.hotkeys.size())));
-            arr.arr.push_back(std::move(one));
-        }
-        out->Set(L"presets", arr);
-        out->Set(L"count", json::Value::MakeInt(static_cast<int>(all.size())));
-        return true;
-    });
-    reg(CmdId::HotkeyPresetApply, [this](const Args& args) {
-        const std::wstring id = args.Str(L"preset");
-        if (id.empty()) return false;
-        const auto all = keypreset::LoadFromRoot(Config::Get().RootDir());
-        const keypreset::Preset* p = keypreset::Find(all, id);
-        if (!p) {
-            // 报出可用的 id：只说"方案不存在"等于让调用方自己猜。
-            std::wstring ids;
-            for (const auto& e : all) {
-                if (!ids.empty()) ids += L" / ";
-                ids += e.id;
-            }
-            CommandBus::Get().NoteFailure(L"未知的键位方案：" + id + L"（可用：" + ids + L"）");
+        // 写盘失败不能报成功：否则 AI 以为用户键位已经恢复出厂，重启又变回去。
+        if (input_.LastWriteFailed()) {
+            CommandBus::Get().NoteFailure(L"键位已还原，但写盘失败（改动只在本次会话有效）");
             return false;
         }
-        // "程序默认" = 清空全部覆盖。逐条写入会把每条默认键都写成覆盖项，
-        // 界面全变"已自定义"而值与默认一模一样 —— 那是纯粹的噪音。
-        if (p->id == L"default") {
-            input_.ResetDefaults();
-        } else {
-            const int n = hotkeyManager_.ApplyPreset(*p);
-            // 0 条不是失败：方案与当前键位本来就一致。用 NoteWarning 说一句，
-            // 而不是 NoteFailure —— 后者会让调用方以为没生效并去重试。
-            if (n == 0) CommandBus::Get().NoteWarning(L"方案与当前键位一致，无需改动");
-        }
-        hotkeyManager_.OnKeymapChangedExternally();
         return true;
     });
     // 首选项面板本身早就存在，但只有一条入口：导航栏右键 →「设置…」。

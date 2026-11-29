@@ -4,6 +4,7 @@
 // 几何在 tab_strip_layout、菜单在 tab_strip_actions。本文件不画也不命中。
 #include "tab_strip.h"
 
+#include "tab_drop.h"
 #include "tab_uia.h"
 #include "platform_win.h"
 
@@ -16,9 +17,25 @@ void TabStrip::Create(HWND parent, const Theme& theme) {
     // 用运行值而不是编译期基准：tabBarHeight 可在设置里改，Create 时就要按新高度建窗。
     hwnd_ = win::CreateChild(kTabStripClass, parent, this, theme.barTab());
     if (!hwnd_) return;
+    // 外部拖放双通道（与书签栏同款取舍，见 tab_drop.h）：
+    //   · RegisterDragDrop —— OLE 通道，支持虚拟项/命名空间（此电脑、网络、回收站）
+    //   · DragAcceptFiles  —— CF_HDROP 通道，资源管理器/桌面这类老式拖放只走它
+    // 只挂 OLE 会让"从桌面拖文件夹到标签栏"偶尔没反应（取决于源程序的拖放实现），
+    // 只挂 HDROP 则拖虚拟项永远没反应。两条都挂，落点语义由 tab_strip_drop.cpp 统一。
+    DragAcceptFiles(hwnd_, TRUE);
+    TabDropAttach(hwnd_, this);
 }
 
 TabStrip::~TabStrip() {
+    if (hwnd_) {
+        // 摘掉两条拖放通道。**放在析构而不是 WM_DESTROY**：控件没有自己的
+        // Destroy 入口，App 销毁主窗口时子窗口跟着没了，WM_DESTROY 到这时
+        // 才摘已经晚于句柄失效。RevokeDragDrop 对失效句柄返回错误，
+        // TabDropDetach 照样把 DropTarget 的引用放掉（不泄漏），
+        // DragAcceptFiles(FALSE) 对失效句柄是无操作。
+        TabDropDetach(hwnd_);
+        DragAcceptFiles(hwnd_, FALSE);
+    }
     uia::Release(hwnd_);   // 释放 UIA 根 provider（客户端仍持有的引用由 COM 计数管理）
     ReleaseIcons();
 }
@@ -195,6 +212,32 @@ void TabStrip::NotifySelect(int index) {
     if (index < 0 || index >= static_cast<int>(items_.size())) return;
     const int id = items_[static_cast<size_t>(index)].id;
     PostMessageW(parent_, WM_APP_TAB_SELECT, static_cast<WPARAM>(id), 0);
+}
+
+int TabStrip::TabAtScreenPoint(POINT screen) const {
+    if (!hwnd_) return -1;
+    POINT client = screen;
+    ScreenToClient(hwnd_, &client);
+    // 复用鼠标命中：溢出区右侧（»/+）由 HitTab 的 clipRight 挡掉，
+    // 于是"高亮哪一格"和"鼠标点哪一格"不可能给出两个答案。
+    return HitTab(client.x, client.y);
+}
+
+std::wstring TabStrip::PathAt(int index) const {
+    if (index < 0 || index >= static_cast<int>(items_.size())) return std::wstring();
+    return items_[static_cast<size_t>(index)].path;
+}
+
+void TabStrip::SetDropTargetTab(int index) {
+    if (dropTargetTab_ == index) return;
+    dropTargetTab_ = index;
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void TabStrip::ActivateForDrop(int index) {
+    // 悬停激活走与单击同一条消息：审计、回读、TabSet::IndexOf(id) 的
+    // 身份换算全部复用，不引入第二条"拖放专用"的选中路径。
+    NotifySelect(index);
 }
 
 void TabStrip::CancelRapidClose() {

@@ -120,6 +120,12 @@ LIBS = [
     # AI 面板的 WebSocket 通道（aichat_webview.cpp）走 winsock：
     # socket/connect/htons/closesocket 都在 Ws2_32.dll。同样是系统库，零新增依赖。
     "-lws2_32",
+    # kernel32：dev_proc 的 TerminateJobObject / 原子 fallbacks 的 CancelSynchronousIo。
+    "-lkernel32",
+    # Win11 宿主背景材质（host_backdrop.cpp）：C++/WinRT Composition 的 ABI 支撑
+    # （CreateDispatcherQueueController / RoGetActivationFactory 等）在 windowsapp.dll。
+    # 仍是系统库、运行时按名加载，单 exe 零安装不变。
+    "-lwindowsapp",
 ]
 
 

@@ -9,6 +9,10 @@
 //   nav_bar_draw.cpp        自绘
 //   nav_bar_search.cpp      搜索框控件与历史/范围入口
 //   nav_bar_view_menu.cpp   视图菜单
+//   nav_bar_complete.cpp    地址框补全候选生成 + 输入实时过滤（非模态）
+//   nav_bar_suggest.cpp     地址框非模态建议列表窗口（不抢焦点、主题色、等宽、图标）
+//   nav_bar_paste.cpp       粘贴并前往 / 地址框右键菜单
+//   nav_bar_drop.cpp        外部文件夹拖到地址框导航
 //
 // 【为什么输入单独成文件】它保存的是"按下→抬起→提交"的时序状态；与生命周期
 // 混在一起时，改 Create 很容易顺手改到捕获顺序，而那类错位没有编译错误。
@@ -17,8 +21,12 @@
 #include "platform_win.h"
 #include "icon_glyph.h"
 #include "icon_resolve.h"
+#include "centered_edit.h"
+#include "nav_bar_suggest.h"
 
 NavBar::~NavBar() {
+    NavSuggest::Hide();  // 主栏销毁时不能留下悬浮的建议列表窗口
+    NavDropDetach(hwnd_);
     for (auto& b : buttons_)
         if (b.icon) DestroyIcon(b.icon);
     // leadIcon_ 来自 ico::Cached()，句柄归 icon_resolve 进程级缓存所有。
@@ -33,13 +41,15 @@ void NavBar::Create(HWND parent, const Theme& theme) {
 
     hwnd_ = win::CreateChild(kNavBarClass, parent, this, theme.barNav());
     if (!hwnd_) return;
+    NavDropAttach(hwnd_, this);
 
-    edit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10,
-                            hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    // 创建 / 字体 / 居中摆位全部走共享组件，与设置对话框的搜索框、数值框同一份机制。
+    // ES_MULTILINE 只为拿到 EM_SETRECT 的垂直定位能力（唯一能真正让文字垂直
+    // 居中的机制）；不换行靠 ES_AUTOHSCROLL，Enter/Esc/Tab 已由 EditProc 拦下。
+    edit_ = ui::edit::Create(hwnd_, theme, 0);
     if (edit_) {
-        SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(theme.font), TRUE);
         editFontGen_ = theme.fontGeneration;
-        win::ThemeControl(edit_, theme.dark, L"CFD");
+        ui::edit::ApplyTheme(edit_, theme.dark);
         InstallEditSubclass(edit_);
     }
 
@@ -126,10 +136,10 @@ void NavBar::ReloadTheme() {
         // SHAutoComplete，每次 WM_SETFONT 都重建补全列表，实测 110~170ms。
         // 比的是代次而不是 HFONT 值 —— GDI 句柄会复用，句柄相同≠字体没重建。
         if (editFontGen_ != theme_->fontGeneration) {
-            SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(theme_->font), TRUE);
+            ui::edit::SetFont(edit_, theme_->font);
             editFontGen_ = theme_->fontGeneration;
         }
-        win::ThemeControl(edit_, theme_->dark, L"CFD");
+        ui::edit::ApplyTheme(edit_, theme_->dark);
     }
     // 提示窗宽度按 DPI 缩放 → 重建（TooltipHost 析构会销毁旧窗）
     tooltip_ = ui::TooltipHost();
@@ -163,6 +173,25 @@ void NavBar::RebuildTooltip() {
             items.push_back({b.rc, text});
             break;
         }
+    }
+    // 面包屑段：Opus 的"路径追踪"——悬浮在某段上就能看到它对应的完整路径，
+    // 不必进编辑态。规则与命中一致：段文本区显示路径，其右侧分隔符区说明菜单内容。
+    // ghost 段（向上导航后留下的历史分支）左键可点回旧位置，但灰字看着像点不动，
+    // 所以明确标注 —— 对应 RESEARCH-NAVBAR 清单 17 的"看得见点不动"缺口。
+    const auto& parts = model_.parts();
+    for (size_t k = 0; k < segRects_.size(); ++k) {
+        const int pi = firstShown_ + static_cast<int>(k);
+        if (pi < 0 || pi >= static_cast<int>(parts.size())) continue;
+        const CrumbPart& part = parts[static_cast<size_t>(pi)];
+        std::wstring text = part.path;
+        if (part.ghost) text = L"历史位置（点击返回）：" + text;
+        items.push_back({segRects_[k], text});
+    }
+    for (size_t k = 0; k < chevRects_.size(); ++k) {
+        const int pi = firstShown_ + static_cast<int>(k);
+        if (pi < 0 || pi >= static_cast<int>(parts.size())) continue;
+        const CrumbPart& part = parts[static_cast<size_t>(pi)];
+        items.push_back({chevRects_[k], L"显示「" + part.label + L"」的子文件夹"});
     }
     tooltip_.SetTools(items);
 }

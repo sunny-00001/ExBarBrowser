@@ -168,11 +168,9 @@ ExBarBrowser_Popup                   WS_POPUP | WS_EX_TOOLWINDOW | CS_DROPSHADOW
 | `hotkey_manager_actions.cpp` | 管理器交互**分派**：点到哪儿 → 调哪个动作（点击 / 键盘 / 清除 / 还原） | 捕获状态机、菜单、剪贴板 | `chord.h` |
 | `hotkey_manager_capture.cpp` | 改键捕获与按键录制状态机（捕获 / 冲突待确认 / 录制三态 + 冲突对方查询） | 分派 | `chord.h` |
 | `hotkey_manager_menu.cpp` | 行右键菜单（改键 / 清除 / 还原 / 复制 id / 打开命令面板 / 撤销重做） | 业务逻辑 | `str.h` |
-| `hotkey_manager_clip.cpp` | 撤销/重做栈 + 剪贴板（复制 id / 导出 / 导入，格式与 `settings.json` 的 `hotkeys` 段同构） | 分派 | `clipboard.h`、`json.h` |
-| `hotkey_manager_preset.cpp` | 套用键位方案：命令 id → setting 反查、键位文本归一化比较、整批事务；以及「方案」菜单 | 分派 | `key_preset.h`、`chord.h` |
-| `key_preset.h/.cpp` | 方案文件解析（`data/keymap_presets.json`）与兜底（文件坏了仍返回「程序默认」） | 无（纯数据） | `json.h`、`text_file.h` |
+| `hotkey_manager_clip.cpp` | 撤销/重做栈 + 剪贴板（复制 id / 导出 / 导入，格式与 `keymap.json` 的 `hotkeys` 段同构） | 分派 | `clipboard.h`、`json.h` |
 | `prompt.h/.cpp` | 文本输入对话框（书签重命名/新建分类） | 业务 | `theme.h` |
-| `config.h/.cpp` | 设置/会话/最近访问/键位覆盖；`<exe>\data` 路径 | UI | `json.h`、`text_file.h` |
+| `config.h/.cpp` | 设置/会话/最近访问；`<exe>\data` 路径（键位规则不在配置里，见 `keymap.h/.cpp`） | UI | `json.h`、`text_file.h` |
 | `json.h/.cpp` | 极简 JSON（读 keymap/settings/mouse） | 流式/注释 | 标准库 |
 | `text_file.h/.cpp` | UTF-8 读写（原子替换）+ 路径工具 | 业务 | 系统头 |
 | `app.h/.cpp` | 装配与生命周期：单例、窗口创建、`OnCreate/OnDestroy`、鼠标入口 | 绘制细节、shell 调用细节 | 全部 |
@@ -399,26 +397,31 @@ struct Tab {
 
 ## 7. 主题与 DPI
 
-`Theme` 是唯一视觉来源。令牌（2026-11-19 本机实测值，不是抄来的标准值）：
+`Theme` 是唯一视觉来源。令牌值以 `src/ui_palette.h` 为准（下表 2026-11-29 与源码逐项对齐）：
 
 | 令牌 | 深色 | 浅色 | 用途 |
 |---|---|---|---|
-| `bg` | `#141414` | `#ffffff` | 文件区 / 视图底 / 激活标签 |
-| `bar` | `#1e1e1e` | `#f3f3f3` | 标签栏 / 导航栏 / 状态栏底 |
-| `barAlt` | `#262626` | `#ffffff` | 地址编辑框底 |
-| `hover` | `#2d2d2d` | `#e8e8e8` | 悬停高亮 |
-| `pressed` | `#3a3a3a` | `#dcdcdc` | 按下态 |
-| `line` | `#303030` | `#dcdcdc` | 分隔线 |
-| `text` | `#f0f0f0` | `#1a1a1a` | 主文字 |
-| `sub` | `#9d9d9d` | `#5f5f5f` | 次要文字 / 图标 |
-| `disabled` | `#6b6b6b` | `#a0a0a0` | 禁用文字 / ghost 段 |
-| `chevron` | `#a8a8a8` | `#6a6a6a` | 面包屑 chevron / 折叠钮 |
-| `accent` | `#4cc2ff` | `#0067c0` | 激活下划线 / 编辑框焦点环 |
-| `editBg` | `#1f1f1f` | `#ffffff` | 地址框底（`brEdit`） |
-| `editBorder` | `#333333` | `#d0d0d0` | 地址框 / 弹层边框 |
-| `listBg` | `#2b2b2b` | `#ffffff` | 弹层底（备用；当前行底用 `bar`） |
-| `listHot` | `#3a3a3a` | `#f0f0f0` | 弹层悬停行 |
-| `listSel` | `#2a4a66` | `#cce8ff` | 弹层选中行 |
+| `bg` | `#191919` | `#ffffff` | 文件区 / 视图底 / 激活标签 / **所有自绘栏底**（见 `BarBackgroundFill`） |
+| `hover` | `#3a3a3a` | `#e5e5e5` | 悬停高亮 |
+| `pressed` | `#2e2e2e` | `#d0d0d0` | 按下态 |
+| `line` | `#3f3f3f` | `#d0d0d0` | 分隔线 |
+| `text` | `#eeeeee` | `#1a1a1a` | 主文字 |
+| `sub` | `#9a9a9a` | `#606060` | 次要文字 / 图标 |
+| `disabled` | `#606060` | `#b0b0b0` | 禁用文字 / ghost 段 |
+| `chevron` | `#bbbbbb` | `#666666` | 面包屑 chevron / 折叠钮 |
+| `accent` | `#4ca0ff` | `#0078d7` | 激活下划线 / 编辑框焦点环 |
+| `editBg` | `#2a2a2a` | `#ffffff` | 输入框底（地址框 / 搜索框 / 设置项，`brEdit`） |
+| `editBorder` | `#555555` | `#c8c8c8` | 地址框 / 弹层边框 |
+| `listBg` | `#202020` | `#ffffff` | 弹层 / 下拉列表底（**不是**文件列表底，见 `custom_file_list_paint.cpp`） |
+| `listHot` | `#353535` | `#e8e8e8` | 弹层悬停行 |
+| `listSel` | `#4c9fff` | `#cce8ff` | 弹层选中行 |
+| `tabFill` | `#2a2a2a` | `#dce1e7` | 斜切样式的非激活标签底 |
+| `navSep` | `#383838` | `#d0d0d0` | 导航树组间分隔线 |
+| `paneSep` | `#4a4a4a` | `#646464` | 贴着 Shell 视图边缘的分界线 |
+
+> 已删除的两个令牌：`bar`（恒等于 `bg`，栏位底只走 `BarBackgroundFill`）、
+> `barAlt`（恒等于 `editBg`，输入框底只走 `editBg`）。它们曾经只是同一个颜色的
+> 第二个名字，导致"工具栏/输入框底"各有一处独立取值点。
 
 字体：`font` 9 pt Segoe UI、`fontBold` 9 pt Semibold（当前未用于面包屑，保留给标题类场景）、
 `glyphFont` 10 pt **Segoe MDL2 Assets**（向上 `0xE74A`、视图 `0xE700` 等字形；缺字体时退化成方框）。

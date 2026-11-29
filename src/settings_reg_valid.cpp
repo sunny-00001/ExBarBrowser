@@ -6,7 +6,8 @@
 
 #include <cmath>   // std::floor / std::trunc：拒绝带小数的数字，不做静默截断
 
-#include "str.h"   // str::IEquals（枚举值比较，大小写不敏感）
+#include "keymap.h"   // LoadKeymap：键位只读面从 data/keymap.json 现读
+#include "str.h"      // str::IEquals（枚举值比较，大小写不敏感）
 
 namespace settings_reg {
 
@@ -298,10 +299,18 @@ json::Value TabMetaValue(const std::vector<TabMeta>& v) {
     return a;
 }
 
-// hotkeyOverrides：setting → 按键。只读导出成对象（键是设置名，值是按键串）。
-json::Value HotkeyValue(const std::vector<std::pair<std::wstring, std::wstring>>& v) {
+// hotkeys：setting → 按键。只读导出成对象（键是设置名，值是按键串）。
+//
+// 【数据从哪来】data/keymap.json —— 键位规则的唯一真相。以前读的是
+// Settings::hotkeyOverrides（settings.json 的第二份覆盖表），那份已删除。
+// 这里现读文件而不是从 Settings 取，是因为键位根本不在 Settings 里了；
+// 读失败（文件缺失）返回空对象而不是报错：缺文件时程序跑的是内置默认表，
+// "没有用户改动"正是空对象的语义。
+json::Value HotkeyValue() {
     json::Value o = json::Value::MakeObject();
-    for (const auto& kv : v) o.Set(kv.first, json::Value::MakeStr(kv.second));
+    Keymap km;
+    if (!LoadKeymap(Config::Get().KeymapPath(), &km)) return o;
+    for (const auto& hk : km.hotkeys) o.Set(hk.setting, json::Value::MakeStr(hk.key));
     return o;
 }
 

@@ -6,7 +6,7 @@
 // 只在这里改。放在 actions.cpp 里时，"点了一下为什么变成在改键"要跨 200 行
 // 才看得明白。
 //
-// 【写下去之前先说清后果】改键直接落 settings.json 并立刻 Reload。所以冲突键
+// 【写下去之前先说清后果】改键直接落 data/keymap.json 并立刻 Reload。所以冲突键
 // 要**先问一句**（再按一次确认）—— 本程序的键位是"先到先得"，绑上去之后另一条
 // 会永久按不出来，界面上的"冲突"两个字远不足以让人意识到这件事。
 #include "hotkey_manager.h"
@@ -85,9 +85,18 @@ void HotkeyManager::BeginCapture() {
     }
     if (capturing_ && captureSetting_ == row->src.setting) return;
     if (row->sequence) {
-        // 序列键要改状态机（多键 + 超时 + 唯一匹配），不是"换个字符串"。
-        // 说清去处，不让人在这里反复试。
-        SetStatus(L"序列键请改 data/keymap.json 的 sequences（需要多键状态机）", true);
+        // 序列是"g g"这样的多键文本，不是一次按键捕获 —— 走文本编辑弹窗。
+        // 落盘后 Router 会重建序列状态机（见 InputRouter::SetSequence）。
+        EditSequence(*row);
+        return;
+    }
+    if (row->mouse) {
+        // 鼠标规则不是 chord，没有"按键捕获"可言 —— 走下拉式编辑弹窗。
+        if (row->src.mouseBuiltin) {
+            SetStatus(L"这是内置默认规则，不可编辑（要覆盖它请在 mouse.json 加一条）", true);
+            return;
+        }
+        EditMouseRule(*row);
         return;
     }
     if (!row->src.implemented) {
@@ -101,6 +110,7 @@ void HotkeyManager::BeginCapture() {
     status_.clear();
     statusError_ = false;
     SetFocus(hwnd_);   // 键盘必须落在本窗口，否则捕获不到
+    SyncDetailEdits();   // 藏起键位 EDIT，改由 PaintDetail 画实时回显框
     const int vi = SelectedViewIndex();
     if (vi >= 0) EnsureVisible(vi);
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -112,6 +122,7 @@ void HotkeyManager::CancelCapture() {
     captureSetting_.clear();
     conflictPending_ = false;
     pendingPeer_.clear();
+    SyncDetailEdits();   // 键位 EDIT 回来，文本恢复成选中行的真实键
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -152,10 +163,11 @@ void HotkeyManager::CommitCapture(const KeyChord& c) {
     for (const Row& r : rows_) {
         if (r.src.setting == setting) {
             command = r.src.command;
-            // 撤销要记"改动前是什么"：原本有覆盖项就记它，没有就记空
-            // （空 = 还原时删覆盖项、回落到默认）。记成"当前显示值"是错的 ——
-            // 那会把默认键位固化成一条覆盖项。
-            oldKey = r.custom ? r.src.key : std::wstring();
+            // 撤销要记"改动前是什么"：原本是自定义/解绑就记那个值，
+            // 还是出厂值就记空（空 = 撤销时还原出厂键）。记成"当前显示值"是错的 ——
+            // 那会把出厂键位固化成一条"用户改过"的记录。
+            oldKey = r.unbound ? std::wstring(kHotkeyDisabled)
+                               : (r.custom ? r.src.key : std::wstring());
             break;
         }
     }
@@ -164,8 +176,9 @@ void HotkeyManager::CommitCapture(const KeyChord& c) {
     pendingPeer_.clear();
     if (command.empty()) return;
 
-    if (!router_->SetKeyForCommand(command, key)) {
-        SetStatus(L"改键失败：命令不可绑键", true);
+    if (!router_->SetKeyForSetting(setting, key)) {
+        SetStatus(router_->LastWriteFailed() ? L"改键失败：写盘失败（改动只在本次会话有效）"
+                                             : L"改键失败：命令不可绑键", true);
         return;
     }
     PushUndo({setting, oldKey, key});

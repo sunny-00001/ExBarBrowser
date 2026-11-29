@@ -17,7 +17,9 @@
 #include "icon_resolve.h"
 #include "search_folder.h"  // searchfolder::Create —— 原生搜索文件夹（系统搜索协议）
 #include "search_scope.h"   // searchscope::Resolve —— 搜索范围 → 作用域的唯一真源
-#include "search_url.h"  // searchurl::Trim —— 搜索词规范化
+#include "search_url.h"  // searchurl::Trim / IsSearchTitle（搜索词规范化与视图判据）
+#include "view_mode_apply.h"  // P0：导航后按路径优先级重套视图档位
+#include "shell_command.h"   // 地址栏裸命令/程序语义（cmd / notepad / URL）
 
 // ---------------------------------------------------------------- 执行
 //
@@ -48,25 +50,6 @@ void ReportNavFailure(HWND owner, const std::wstring& path) {
     MessageBoxW(owner, (L"无法打开：\n" + path).c_str(), id::kBrandShort, MB_ICONWARNING);
 }
 
-// 搜索结果视图的标题前缀。
-//
-// 【它是显示名，不是解析名】导航完成回调给 App 的 path 来自 PidlName，用的是
-// SIGDN_DESKTOPABSOLUTEPARSING —— 搜索文件夹在那一口径下是 "search-ms:..."，
-// **不是** "搜索: ..."。所以判"当前是不是搜索视图"必须两个前缀都认：
-//   · "搜索: "    —— 我们给的显示名（display / 标题 / 状态快照 activePath）
-//   · "search-ms:" —— shell 规范化后的解析名（完成回调给的 path）
-// 只认前者会让 !IsSearchTitle(path) 对搜索视图恒真 —— 进入搜索结果的第一条
-// 完成回调就把 searchFrom/searchQuery 清掉：快照里 searching 永远 false、
-// 上一级回不到来源目录、二次搜索拿 search-ms: 当范围报"不是磁盘目录"。
-constexpr wchar_t kSearchTitlePrefix[] = L"搜索: ";
-constexpr wchar_t kSearchParsingPrefix[] = L"search-ms:";
-
-// 路径是不是搜索结果视图的路径（两种口径都认，见上）。
-bool IsSearchTitle(const std::wstring& path) {
-    return path.rfind(kSearchTitlePrefix, 0) == 0 ||
-           path.rfind(kSearchParsingPrefix, 0) == 0;
-}
-
 }  // namespace
 
 //   1. 让历史栈决定这一跳该压栈还是原地收敛（Request）
@@ -78,6 +61,21 @@ bool App::NavigateActive(const std::wstring& path, bool push) {
 
 bool App::NavigateInPane(Pane* p, const std::wstring& path, bool push) {
     if (!p || path.empty()) return false;
+
+    // 裸命令 / 程序 / URL：Explorer / Opus 地址栏的语义 —— 敲 cmd、notepad、
+    // https://... 回车是"执行"，不是"导航到一个叫 cmd 的目录"。放在 nav.Request
+    // 之前，与"目标是文件"分支一样不压历史栈（程序不是历史条目）。
+    const shellcmd::Command cmd = shellcmd::Parse(path);
+    if (cmd.isCommand) {
+        const HINSTANCE r =
+            ShellExecuteW(hwnd_, L"open", cmd.file.c_str(),
+                          cmd.args.empty() ? nullptr : cmd.args.c_str(), nullptr, SW_SHOWNORMAL);
+        const bool ok = reinterpret_cast<INT_PTR>(r) > 32;
+        LogDbg(L"[nav] 命令/程序交给 shell：%s %s ok=%d", cmd.file.c_str(), cmd.args.c_str(),
+               ok ? 1 : 0);
+        if (!ok) ReportNavFailure(hwnd_, path);
+        return ok;
+    }
 
     // 目标是**文件**时不该走"导航"：IExplorerBrowser::BrowseToObject 对文件项
     // 返回失败，于是地址栏里敲 `C:\Windows\notepad.exe` 回车得到的是一句
@@ -247,7 +245,7 @@ bool App::RunSearch(const std::wstring& query, std::wstring* title) {
     const std::wstring shortLabel = searchscope::RangeShortLabel(SearchRange());
     const std::wstring scopeText =
         t.scopeDir.empty() ? shortLabel : t.scopeDir + L"（" + shortLabel + L"）";
-    const std::wstring name = std::wstring(kSearchTitlePrefix) + q + L" · " + scopeText;
+    const std::wstring name = std::wstring(searchurl::kSearchTitlePrefix) + q + L" · " + scopeText;
     PIDLIST_ABSOLUTE pidl = nullptr;
     if (!searchfolder::Create(q, t.scopeDir, t.onlyThisLayer, name, &pidl)) {
         const std::wstring why = L"系统搜索不可用（这台机器没有可用的 Windows Search 索引）";
@@ -283,14 +281,15 @@ void App::RunSearchViaCommand(const std::wstring& query) {
 }
 
 void App::RefreshActive() {
+    // 只在用户主动（CmdRefresh / 文件操作后）调用时重建视图。shell 通知
+    // 引起的自动刷新已移除：IShellView 会自己增量更新，宿主调 Refresh()
+    // 会重建列表控件、丢失滚动位置（见 nav_pane_shell.cpp 顶部说明）。
     Pane* p = ActivePane();
     if (p && p->view) p->view->Refresh();
-}
-
-void App::ScheduleViewAutoRefresh() {
-    // 重复 SetTimer 只重置间隔、不叠加（同一 hwnd + 同一 id）。
-    // shell 批量操作连发几十条通知 → 只有最后一条之后 300ms 刷一次。
-    SetTimer(hwnd_, kViewRefreshTimer, 300, nullptr);
+    // 自绘列表是快照式枚举，shell 的 Refresh() 到不了它（N2）：F5 之后两轨各说
+    // 各话（shell 清选中滚回顶、自绘层留在旧快照）。NewFolder/NewTextFile/
+    // CopyToFolder 等命令也走这里，重枚举让"新建的文件立刻可见"不必等 150ms 防抖。
+    RefreshActiveCustomList();
 }
 
 std::vector<std::wstring> App::HistoryList(bool backward) const {
@@ -413,9 +412,35 @@ void App::OnTabNav(ShellView* view, const std::wstring& path, const std::wstring
     // 两档直接报"它不是磁盘目录"，而视图明明停在 E:\ExBarBrowser。
     //
     // 判据是完成路径的前缀：搜索视图的解析名就是标题（见 kSearchTitlePrefix）。
-    if (!p->searchFrom.empty() && !path.empty() && !IsSearchTitle(path)) {
+    if (!p->searchFrom.empty() && !path.empty() && !searchurl::IsSearchTitle(path)) {
         p->searchFrom.clear();
         p->searchQuery.clear();
+    }
+
+    // 导航后按策略重套：①每目录记忆 → ②系统文件夹档 → ③全局默认。
+    // 三条都走，普通目录恒落在③（确定性）—— 实测本宿主不把我们的档位写回
+    // shell bag，"随 shell 记忆"等于同一程序里各文件夹档位不一致。
+    // 要资源管理器那种各记各的，把 reapplyOnNavigate 关掉（整条策略不介入）。
+    // 搜索视图豁免（Resolve 返回 -1）。
+    // 【必须无条件调用】EnsureViewMode 在 mode<0 时会清掉上一次导航挂起的定时器 ——
+    // 否则从普通目录快速导航到搜索视图时，旧的等待定时器会在搜索结果就位后
+    // 把普通档位套上去，冲掉搜索视图固定的详细信息（重审发现的竞态）。
+    // 二次定案：默认只有①每目录覆盖命中才有档位；未命中返回 -1，EnsureViewMode
+    // 会清掉挂起的重套定时器 —— 不重套，也就没有"先平铺、后变详细"的跳变。
+    const Settings& viewSettings = Config::Get().s();
+    const int mode = viewSettings.viewPrefs.reapplyOnNavigate
+                         ? viewmodeapply::ResolveForPath(path, viewSettings) : -1;
+    view->EnsureViewMode(mode);
+    // 活状态：命中规则就用规则档；跟随系统默认时读回 DefView 的真实档位，
+    // 保证视图菜单打勾/缩放基准不停留在上一次导航的旧值。
+    if (mode >= 0) {
+        viewMode_ = mode;
+    } else {
+        int fvm = 0, icon = 0;
+        if (view->GetViewMode(&fvm, &icon)) {
+            const int idx = viewmode::ModeIndexFor(fvm, icon);
+            if (idx >= 0) viewMode_ = idx;
+        }
     }
 
     // 会话选中恢复：首次导航完成即消费。目标目录匹配 → 恢复选中；

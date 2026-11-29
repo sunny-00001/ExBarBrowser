@@ -8,9 +8,11 @@
 #include <vector>
 
 #include "common.h"
+#include "tab_hover_preview.h"
 #include "mouse_rules.h"
 #include "tooltip_host.h"
 #include "tab_set.h"
+#include "tab_shape.h"
 #include "theme.h"
 
 // 逻辑像素（Theme::S 再缩放）。Layout 与窗口初建尺寸共用，避免两处各写一个数。
@@ -187,6 +189,10 @@ enum TabMenuAction {    kTabMenuNew = 1,
     kTabMenuMoveLast,
     kTabMenuMoveNewWindow,   // 有损近似：新实例按路径打开 + 关闭源标签
     kTabMenuColor,       // 不是动作本身：TabStrip 再弹一层色板，选中行走 TabSetColor(color,index)
+    // 标签组：复用 color 作组标识，三个动作都有对应命令（R20 人机等价）。
+    kTabMenuGroupNext,   // 切到同组下一个标签
+    kTabMenuGroupPrev,   // 切到同组上一个标签
+    kTabMenuGroupClose,  // 关闭同组其他标签（保留被右键的这个）
     // 关闭历史条目：action = kTabMenuReopenBase + 序号（0 = 最近关闭）。
     // 用基址+偏移而不是为每条加一个枚举项：栈深 20，枚举会被撑成噪声。
     kTabMenuReopenBase = 1000,
@@ -205,9 +211,45 @@ public:
     void SetTabs(const std::vector<core::TabRef>& refs, int active, bool canReopen,
                  const std::vector<std::wstring>& closed = {});
     void ReloadTheme();
+    // 标签栏几何的**唯一**重排入口：改完标签宽度 / 形状后必须调它。
+    //
+    // 【为什么不靠 AffectsLayout】那条只管**整窗客户区**的分配；App::Layout 只
+    // MoveWindow 标签栏，尺寸没变时不发 WM_SIZE —— 标签栏于是不会自己重排，
+    // 表现为"config.set tabShape 返回成功、界面却没变"。
+    void RefreshLayout();
     // 释放图标缓存；WM_DESTROY 与析构都会调，重复调用安全。
     void ReleaseIcons();
     void SetMouseSink(MouseSink fn) { sink_ = std::move(fn); }
+
+    // ---- 外部拖放（tab_drop.cpp 调用）----
+    // 拖入高亮：外部拖放悬停在栏上时点亮，告诉用户"松手会开新标签"。
+    // 只影响绘制（底部一条 accent 线），不参与命中/布局。
+    void SetDropHot(bool on);
+    // 外部拖放的 CF_HDROP 通道（实现见 tab_strip_drop.cpp）：
+    // OLE 通道在 tab_drop.cpp，两条通道最终都落到 ApplyDroppedPaths。
+    void OnDropFiles(HDROP drop);
+
+    // 把外部拖入的路径各开一个新标签（走命令总线，审计/断言同源）。返回成功条数。
+    // 语义：目录 → 在新标签里打开它；文件 → 在新标签里打开它**所在的目录**
+    // （拖文件到标签栏的意图是"去它那儿"，启动文件属于双击/Enter，不在手势里做）。
+    // 命名空间项（此电脑/网络…）原样交给命令，不做父目录推导 —— 它们没有父级语义。
+    int ApplyDroppedPaths(const std::vector<std::wstring>& paths);
+
+    // ---- 拖到具体标签的落点语义（tab_drop.cpp 调用）----
+    // 屏幕坐标落在哪个标签上；-1 = 空白/+/»/栏外。与鼠标命中同一口径，
+    // 保证"高亮的是哪个标签、松手就落到哪个标签"不会分叉。
+    int TabAtScreenPoint(POINT screen) const;
+    // 第 i 个标签当前所在目录（拖入项的落点；目录本身可能就是子文件夹）。
+    // 命名空间项原样返回，调用方须过滤（fs.copy.to 只吃文件系统路径）。
+    std::wstring PathAt(int index) const;
+    // 拖放悬停目标标签高亮（-1 = 清除）。只动绘制，不改选中态。
+    void SetDropTargetTab(int index);
+    // 悬停激活：转投 WM_APP_TAB_SELECT，与单击同一条路径（审计/回读同源）。
+    void ActivateForDrop(int index);
+    // 把拖入路径放进指定标签所在目录（走 fs.copy.to / fs.move.to）。
+    // 返回成功条数；目标是命名空间项或命令失败时返回 0，由调用方回退到开新标签。
+    // OLE 与 WM_DROPFILES 两条通道共用这一份，落点语义不可能分叉。
+    int DropPathsIntoTab(int index, const std::vector<std::wstring>& paths, bool move);
 
 private:
     // 行 = 一条标签的渲染数据，由 SetTabs 从 core::TabRef 生成；icon 归本类所有。
@@ -236,8 +278,15 @@ private:
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Handle(HWND, UINT, WPARAM, LPARAM);
     void Layout();
+    // 当前形状的几度量（经典样式下 d/g/over 全为 0，调用方不必分支"是不是斜切"）。
+    // 形状是配置项、几何按**物理**栏高换算，比例令牌在 theme.h（见 tab_shape.h）。
+    tabshape::Metrics ShapeMetrics() const;
     void Paint(HWND);
     void UpdateHover(HWND, int x, int y);
+    // 悬停预览的启停与到点显示（实现在 tab_strip_hover.cpp，守 500 行上限）。
+    void UpdateHoverPreview(HWND h);
+    void CancelHoverPreview(HWND h);
+    int ShowHoverPreview(HWND h);
     int HitTab(int x, int y) const;
     int HitClose(int x, int y) const;
     // 关闭钮只在"激活标签 / 悬停在该标签"时绘制；命中测试必须用同一判据，
@@ -251,6 +300,9 @@ private:
     // 于是一次单击被规则吞掉；双击时第一次 UP 没生效，最后一次 UP 又真新建了标签。
     int MouseTargetAt(int x, int y) const;
     void ShowTabMenu(int index, POINT screen);
+    // 标签栏空白处的右键菜单：没有目标标签，只列与集合相关的动作
+    // （新建/切换器/最近关闭）。动作号复用 kTabMenu*，由 App 侧按 index=-1 分发。
+    void ShowEmptyAreaMenu(POINT screen);
     // 颜色二级菜单（从 ShowTabMenu 里再弹一层）。当前色打勾。
     void ShowTabColorMenu(int index, POINT screen);
     void ShowOverflowMenu(POINT screen);
@@ -339,6 +391,12 @@ private:
     std::vector<std::wstring> closed_;
     Hover hoverKind_ = kNone;
     int hoverIndex_ = -1;
+    // 悬停预览：定时器 id=5（主窗口用 1/2，本窗口 3/4 已被拖拽/动画占用）。
+    // 500ms 预备期，到点才枚举目录并建浮层，掠过标签不会弹闪。
+    static constexpr UINT_PTR kHoverPreviewTimer = 5;
+    static constexpr UINT kHoverPreviewDelayMs = 500;
+    int hoverPreviewTab_ = -1;
+    tab_hover::HoverPreview hoverPreview_;
     bool tracking_ = false;
     // 双击尾巴的那一次 UP 不是新的单击：关闭标签后若再 NotifySelect，
     // 消息顺序会是 CLOSE → SELECT(旧下标)，旧下标此时已经指向别的标签。
@@ -379,6 +437,12 @@ private:
     static constexpr UINT_PTR kAnimTimer = 4;   // 标签栏窗口内的定时器 id
     // 关闭按钮按下时锁定索引：up 必须用按下时的索引，否则按 A 松到 B 会关掉 B。
     int closeDownIdx_ = -1;
+
+    // 外部拖放悬停在栏上（tab_drop.cpp 维护）。只用于绘制那条底部 accent 线。
+    bool dropHot_ = false;
+    // 外部拖放悬停在**具体标签**上的下标（-1 = 无）。只用于绘制目标边框，
+    // 与 dropHot_ 并存：整条线说"这里可放"，边框说"松手落进这一格"。
+    int dropTargetTab_ = -1;
 
     MouseSink sink_;
 };

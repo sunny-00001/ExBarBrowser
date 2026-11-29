@@ -14,11 +14,18 @@
 // 这里对齐同一套心智。代价是"捕获键位期间要自己盯着焦点"——见 BeginCapture。
 //
 // 【分层与设置对话框一致】五个 .cpp 按"做什么"分，不按行数分：
-//   hotkey_manager.cpp          窗口生命周期 / 消息路由
-//   hotkey_manager_model.cpp    模型（哪些行可见 / 冲突是谁 / 搜索匹配）
-//   hotkey_manager_layout.cpp   排布（画在哪）/ 命中（点到哪儿）—— 同一份矩形
-//   hotkey_manager_draw.cpp     绘制
-//   hotkey_manager_actions.cpp  交互（点击 / 键盘 / 改键 / 清除 / 还原）
+//   hotkey_manager.cpp           窗口生命周期 / 消息路由 / 子控件子类
+//   hotkey_manager_model.cpp     模型（哪些行可见 / 冲突是谁 / 搜索匹配）
+//   hotkey_manager_layout.cpp    三栏几何 / 行与详情命中 —— 与绘制共用矩形
+//   hotkey_manager_toolbar.cpp   工具栏按钮表 / 几何 / 启用原因 / 浮层热区
+//   hotkey_manager_draw.cpp      三栏绘制
+//   hotkey_manager_toolbar_draw.cpp 工具栏绘制
+//   hotkey_manager_actions.cpp   点击 / 键盘 / 工具分派
+//   hotkey_manager_edit.cpp      批量改键动作（清除 / 还原）
+//   hotkey_manager_detail.cpp    右栏三个 EDIT 的显示与提交
+//   hotkey_manager_capture.cpp   改键捕获状态机
+//   hotkey_manager_clip.cpp / file.cpp / mouse.cpp / sequence.cpp / menu.cpp
+//                                剪贴板 / 文件 / 鼠标规则 / 序列 / 右键菜单
 #pragma once
 #include <string>
 #include <vector>
@@ -26,8 +33,8 @@
 #include "common.h"
 #include "icon_glyph.h"
 #include "input_router.h"
-#include "key_preset.h"
 #include "theme.h"
+#include "tooltip_host.h"
 
 class HotkeyManager {
 public:
@@ -46,13 +53,6 @@ public:
     void OnKeymapChangedExternally();
     bool Visible() const;
 
-    // 套用一套键位方案（data/keymap_presets.json）。返回真正写入的条数。
-    //
-    // 【为什么是公开的】命令总线上的 hotkey.preset.apply 也走它 —— 界面点击与
-    // 命令走同一个入口，两处各写一份必然出现"点得动、命令没反应"。
-    // 整套写入在一个事务里（一次 Save + Reload），不是逐条。
-    int ApplyPreset(const keypreset::Preset& preset);
-
 private:
     // 一行的状态档。文案与颜色由 StatusText/StatusColor 一处给
     // （绘制与命中不各判一次 —— 两处各判一次迟早会分叉）。
@@ -65,15 +65,16 @@ private:
     // "按名字找一条"；而按键位排是排查冲突时唯一有用的视角。
     enum SortKey { kSortTitle = 0, kSortKey, kSortScope, kSortStatus };
 
-    // 行类型：组合键 / 序列键。
+    // 行类型：组合键 / 序列键 / 鼠标快捷键。
     //
-    // 【为什么必须分开而不是混排】这两类东西的性质根本不同：
-    //   · 组合键 —— 单个 chord，可在这里改键/清除/还原，落 settings.json 的覆盖表
-    //   · 序列键 —— 多键状态机（前缀 + 超时 + 唯一匹配），**只读**，要改得动 keymap.json
+    // 【为什么必须分开而不是混排】这三类东西的性质根本不同：
+    //   · 组合键 —— 单个 chord，可在这里改键/清除/还原，写回 data/keymap.json
+    //   · 序列键 —— 多键状态机（前缀 + 超时 + 唯一匹配），**只读**，要改得动文件
+    //   · 鼠标键 —— 目标区 × 按钮 × 触发 × 修饰键，下拉式编辑（不录制），写回 data/mouse.json
     // 混在一张表里时，112 条可编辑的行被 169 条只读的行埋掉：用户滚半天点中一条
     // 才发现按钮是灰的。分开之后，"能改的东西"与"参考资料"各占一张表，
     // 工具栏的启用态也就不会整片发灰。
-    enum RowType { kTypeChord = 0, kTypeSeq };
+    enum RowType { kTypeChord = 0, kTypeSeq, kTypeMouse };
 
     // 工具栏按钮 id。0 保留为"没命中"，所以从 1 起。
     //
@@ -86,26 +87,36 @@ private:
         kToolNone = 0,
         kToolTabChord = 1,   // 表开关：组合键
         kToolTabSeq,         // 表开关：序列键
-        kToolEdit,           // 改键（等同回车）
+        kToolTabMouse,       // 表开关：鼠标快捷键
+        kToolEdit,           // 改键（等同回车）；鼠标表 = 编辑规则
         kToolClear,        // 清除键位（写解绑哨兵）
-        kToolReset,        // 还原此项默认（删覆盖项）
+        kToolReset,        // 还原此项默认（写回出厂键）
         kToolUndo,         // 撤销
         kToolRedo,         // 重做
         kToolCopyId,       // 复制命令 id
-        kToolExport,       // 导出覆盖表到剪贴板
-        kToolImport,       // 从剪贴板导入覆盖表
-        kToolPreset,       // 键位方案预设（弹出可选方案）
+        kToolExport,       // 导出自定义键位到剪贴板
+        kToolImport,       // 从剪贴板导入自定义键位
+        kToolExportFile,   // 导出自定义键位到 JSON 文件
+        kToolImportFile,   // 从 JSON 文件导入自定义键位
+        // 高频动作从键盘/右键提升成按钮：鼠标用户不必记快捷键。
+        kToolSelectAll,    // 全选当前筛选下的可见行（Ctrl+A）
+        kToolClearSearch,  // 清空搜索词，显示全部（Esc）
+        kToolSort,         // 循环切换排序键（命令→范围→键位→状态）
+        kToolHelp,         // 显示/隐藏快捷键速查卡（F1）
     };
 
     // 一次可撤销的改动。
     //
     // 【为什么记 setting + 旧值，而不是记"命令 + 键"】还原动作的旧值可能是
-    // "没有覆盖项"（回落到默认），那与"覆盖成某个键"是两种状态，用一个字符串
-    // 表达不了。oldKey 空 = 原本没有覆盖项（还原时应当删覆盖项）。
+    // "出厂键位"（该条本来没被改过），那与"改成某个键"是两种状态，用一个
+    // 字符串表达不了。oldKey 空 = 原本是出厂值（撤销时应当还原出厂键）。
     struct UndoStep {
         std::wstring setting;
-        std::wstring oldKey;   // 空 = 原本无覆盖项
-        std::wstring newKey;   // 空 = 改动后无覆盖项
+        std::wstring oldKey;   // 空 = 原本就是出厂值 / 原本没有序列
+        std::wstring newKey;   // 空 = 改动后就是出厂值 / 序列已删除
+        // 序列键按 command 定位（seq 文本会被改，不能当身份）。
+        bool sequence = false;
+        std::wstring command;
     };
 
     // 一行 = 路由层的一行 + 派生态。
@@ -122,9 +133,15 @@ private:
         std::wstring softPeers;
         int status = kOk;
         bool sequence = false;
+        bool mouse = false;     // 鼠标规则行（第四类展示语义，走下拉编辑不录制）
         bool custom = false;    // 用户改过（键位芯片前画实心点）
         bool unbound = false;   // 显式解绑（画空心点）
     };
+
+    // 判断一行是否属于当前表。三态逻辑只在这里写一遍 —— 以前是
+    // `r.sequence == (tableType_==kTypeSeq)` 这个二值式散落在 Refilter /
+    // RebuildGroups / 命中数三处，加第三张表时极易漏改一处导致空表/串表。
+    bool RowInCurrentTable(const Row& r) const;
 
     // 左栏一个筛选项。
     //
@@ -150,13 +167,22 @@ private:
         RECT status{};
     };
 
-    // 右栏几何。同样是绘制与命中共用。
+    // 几何。右栏现在是"表单"：命令 id / 范围 / 键位三块都是真 EDIT
+    // （可复制、可选中、可键入），不是画出来的假文字。Box 是画在父窗口上的
+    // 边框，Edit 是内缩 1px 的控件落位 —— 控件背景不会盖掉这圈边框。
     struct DetailLayout {
         RECT title{};
-        RECT cmd{};
+        RECT cmdLabel{};
+        RECT cmdBox{};
+        RECT cmdEdit{};
+        RECT cmdDrop{};      // 命令字段右端的 ⌄：点开命令下拉列表
+        RECT scopeLabel{};
+        RECT scopeBox{};
+        RECT scopeEdit{};
         RECT keyLabel{};
-        RECT keyChip{};
-        RECT meta{};         // "来源 默认 · 范围 标签栏"
+        RECT keyBox{};       // 捕获态时也在这里画实时回显框
+        RECT keyEdit{};
+        RECT meta{};         // "来源 默认"
         RECT defaultKey{};   // "默认 Ctrl+L"
         RECT conflict{};     // 冲突说明（可能多行）
         RECT edit{};
@@ -169,15 +195,18 @@ private:
     // 工具栏上的一颗按钮。
     //
     // 【为什么按钮表是数据而不是一串手写矩形】工具栏是这一版新增的骨架，按钮
-    // 数量会随功能长（现在 6 颗，将来可能加"比对/预设"）。手写矩形意味着每加
+    // 数量会随功能长（现在 10 颗动作按钮 + 2 颗表开关）。手写矩形意味着每加
     // 一颗都要同步改布局、命中、绘制、禁用判定四处；做成表之后，加按钮只是
     // 往 kToolbar 里加一行，四处自动跟上。
     struct ToolButton {
         int id;                // ToolId
         ico::IconId icon;
-        const wchar_t* text;   // 按钮文字（窄窗口下省略，只留图标）
-        const wchar_t* tip;    // 状态栏悬停提示
+        const wchar_t* tip;    // 悬停浮层提示（图标是唯一视觉，tip 是唯一文字解释）
     };
+    // 【为什么删掉 text 字段】工具栏是纯图标条：按钮上不再出现文字，也不再
+    // 用描边圈出按钮形状（只靠底色表达悬停/选中/主操作）。文字留在 tip 里，
+    // 鼠标停上去由 ui::TooltipHost 浮层给出 —— 状态栏那块留给操作结果，
+    // 不再被"按钮解释"长期占着（那是用户报的"悬浮没提示"的根因）。
     struct ToolRect {
         int id = 0;
         RECT rc{};
@@ -197,10 +226,15 @@ private:
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Handle(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK SearchSub(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    // 右栏三个 EDIT 的子类：uIdSubclass = 1 命令 / 2 范围 / 3 键位。
+    // 命令可键入跳转（回车）/ 点右侧 ⌄ 弹列表；范围回车筛选；键位回车绑定。
+    // Esc 一律还原成选中行的真实值，Tab 把焦点交回列表。
+    static LRESULT CALLBACK DetailEditSub(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 
-    // 搜索框占位文字。与设置对话框同一条规则：框里的字 == 占位文字时不算搜索词
-    // （不引入"框是空的"这个额外状态位，两处各存一份必然会不同步）。
-    // 不用 EM_SETCUEBANNER：那要 comctl32 v6 清单，本工程没有清单。
+    // 搜索框的占位提示。框里确实写着这几个字（无 comctl32 v6 清单，用不了
+    // cue banner），但**语义上它是占位而不是内容**：子类在首次真实输入前
+    // 自动清掉它，退格/删除也是直接清空而非逐字删（规则同设置对话框）。
+    // 因此 searchPlaceholder_ == true 与"用户没在搜"永远等价。
     static constexpr const wchar_t* kSearchPlaceholder = L"搜索命令、键位或 id";
 
     // ---- 模型（hotkey_manager_model.cpp）----
@@ -209,6 +243,7 @@ private:
     void Refilter();        // 按 (group_, query_) 重算 view_ 与各组 hits
     bool Matches(const Row& r) const;
     const Row* Selected() const;
+    const Row* FindRow(const std::wstring& setting) const;   // 批量动作的落位（按 setting 精确找行）
     int SelectedViewIndex() const;              // -1 = 没选中 / 不在当前视图里
     void SelectViewIndex(int vi);
     // 排序：设键 + 方向（同列再点反向）。改完要 Refilter（view_ 的顺序就是显示顺序）。
@@ -246,12 +281,18 @@ private:
     int RowHeight() const;
     int HitGroup(int x, int y) const;      // -1 = 没命中
     int HitRow(int x, int y) const;        // view_ 下标；-1 = 没命中
-    int HitDetail(int x, int y) const;     // 0 无 / 1 编辑 / 2 清除 / 3 还原此项 / 4 还原全部
+    int HitDetail(int x, int y) const;     // 0 无 / 1 编辑 / 2 清除 / 3 还原此项 / 4 还原全部 / 5 命令⌄
     int HitTool(int x, int y) const;       // ToolId；0 = 没命中
     int HitSortHeader(int x, int y) const; // SortKey；-1 = 没命中
     void ScrollBy(int delta);
     void EnsureVisible(int viewIndex);
     bool ToolEnabled(int id) const;
+    // 按钮禁用原因（空 = 可用）。启用判定与提示文案同源：禁用一颗按钮却不
+    // 说为什么，用户只会得到"点了没反应"—— 这正是第二轮反馈的第 2 条。
+    std::wstring ToolDisabledReason(int id) const;
+    // 从 toolRects_ + ToolButton::tip 重建工具栏浮层。布局一变就调：
+    // 矩形热区要跟着按钮走，否则"图标挪了、提示还在老地方"。
+    void RebuildTooltips();
 
     // ---- 绘制（hotkey_manager_draw.cpp）----
     void Paint(HWND hwnd);
@@ -275,23 +316,46 @@ private:
     void OnKeyDown(UINT vk);
     void OnTimer(UINT_PTR id);
     void OnTool(int id);
-    // 弹出"键位方案"菜单并套用选中项。放 preset.cpp（与 ApplyPreset 同处）：
-    // 菜单只是它的入口，逻辑在 ApplyPreset 里。
-    void OnPresetMenu();
     void ToggleRecording();
     void StopRecording();
     void BeginCapture();
     void CancelCapture();
+    // 鼠标规则的编辑走下拉式弹窗（不是键盘捕获），见 hotkey_manager_mouse.cpp。
+    void EditMouseRule(const Row& row);
+    // 序列键的编辑走文本弹窗（多键序列不是一次按键捕获），见 hotkey_manager_sequence.cpp。
+    void EditSequence(const Row& row);
+    // 序列表的「还原全部序列」（两步确认，只动 sequences）。
+    void ResetAllSequences();
     // 捕获到一个完整组合键。可能先要过"这键已经被别人占了"这一关。
     void CommitCapture(const KeyChord& c);
     void ClearSelected();
     void ResetSelected();
     void ResetAll();
+    // 鼠标表下新增一条规则（走下拉弹窗），见 hotkey_manager_mouse.cpp。
+    void AddMouseRule();
     // 复制选中行的命令 id（可粘到 hotkey.set 里）。多选时逐行。
     void CopySelectedIds();
     void ExportToClipboard();
     void ImportFromClipboard();
+    void ExportToFile();
+    void ImportFromFile();
+    // 导出/导入的共用核心。剪贴板与文件两条路必须共用同一套序列化与校验 ——
+    // 否则"导出到文件"存出来的格式和"导入剪贴板"认的格式迟早分叉。
+    // 返回导出文本；count 为实际导出的条数（0 = 没有自定义，调用方别写空文件）。
+    std::wstring BuildExportJsonText(int* count);
+    void ApplyImportText(const std::wstring& text);
     void SetStatus(const std::wstring& msg, bool error = false);
+    // 右栏"键位"EDIT 回车：chord::Parse → 冲突两步确认 → 落盘。
+    // 与捕获路径共用 PeerOf 口径，避免"捕获说冲突、键入说能绑"。
+    void CommitTypedKey();
+    // 右栏"命令"EDIT 回车：按标题/id 定位到对应行（不改写命令本身）。
+    void CommitCommandJump();
+    // 右栏"命令"字段右侧 ⌄：复用 ShowPopupList 列出当前视图的命令。
+    void ShowCommandDropdown();
+    // 右栏"范围"EDIT 回车：把该范围筛成当前组（走 SetGroup）。
+    void ApplyScopeFilter();
+    // 把选中行的命令/范围/键位写回三个 EDIT。选中项变了就必须调。
+    void SyncDetailEdits();
     // 当前按住的修饰键文案（"Ctrl+Shift+"），用于捕获/录制期间的实时回显。
     std::wstring HeldModsText() const;
     void SyncSearchBox();
@@ -300,11 +364,22 @@ private:
     HWND hwnd_ = nullptr;
     HWND owner_ = nullptr;
     HWND searchEdit_ = nullptr;
+    // 右栏三个真 EDIT（命令 id 只读 / 范围可筛选 / 键位可键入提交）。
+    HWND cmdEdit_ = nullptr;
+    HWND scopeEdit_ = nullptr;
+    HWND keyEdit_ = nullptr;
+    // 键入键位时的冲突两步确认：记下待确认的键文本（空 = 没有待确认）。
+    std::wstring pendingTypedKey_;
+    ui::TooltipHost tooltips_;
     const Theme* theme_ = nullptr;
     InputRouter* router_ = nullptr;
 
     std::vector<Row> rows_;      // 全量（与 router_->Rows() 同序）
     std::vector<Group> groups_;
+    // 左栏当前真正画出来的组（groups_ 的下标）。搜索时 Refilter 把 0 命中的组
+    // 剔掉，只留"全部"和有命中的组；绘制与命中都读这一份，所以"看不见的组"
+    // 也点不到。groups_ 始终是全量，清词时原样恢复。
+    std::vector<int> visibleGroups_;
     std::vector<int> view_;      // 可见行（rows_ 下标）
     std::vector<RowLayout> rowLayout_;   // 与 view_ 同序
 
@@ -332,9 +407,9 @@ private:
 
     // ---- 撤销 / 重做 ----
     //
-    // 【为什么要撤销】改键是直接落盘的（settings.json）。一次误点就把用户
-    // 用了半年的键位覆盖掉了 —— 而"还原此项默认"只对**有覆盖项**的行有效，
-    // 覆盖掉一个原本是默认的键之后，用户想回到"刚才那样"没有任何路径。
+    // 【为什么要撤销】改键是直接落盘的（data/keymap.json）。一次误点就把用户
+    // 用了半年的键位覆盖掉了 —— 而"还原此项默认"只对**改过**的行有效，
+    // 覆盖掉一个原本是出厂的键之后，用户想回到"刚才那样"没有任何路径。
     // 撤销栈补的就是这条路。
     std::vector<UndoStep> undo_;
     std::vector<UndoStep> redo_;
@@ -363,6 +438,8 @@ private:
     bool hoverRecord_ = false;
     int hoverTool_ = 0;          // ToolId；0 = 没悬停在按钮上
     int hoverSort_ = -1;         // SortKey；-1 = 没悬停在表头上
+    int pressedTool_ = kToolNone; // 按下态：点下去到抬起来之间给一次可见反馈
+    bool helpVisible_ = false;    // F1 / 帮助按钮的速查卡
     bool tracking_ = false;
 
     int scroll_ = 0;
@@ -383,6 +460,10 @@ private:
     // 以前还有一个 searchBox_（搬家前的"绘制用矩形"），只写不读 —— 已删：
     // 两个矩形表达同一个东西，迟早有一处画的是旧值。
     RECT searchField_{};
+    // 边框内腔（地址栏同规格：外框缩 1px）与放大镜图标的落位。
+    // 它们由 Layout 算一次，绘制与 EDIT 摆位只读，不各算一遍。
+    RECT searchInner_{};
+    RECT searchIconRc_{};
     RECT railList_{};
     RECT railFoot_{};
     RECT recordBtn_{};       // 录制按钮（工具栏右端，搜索框右边）

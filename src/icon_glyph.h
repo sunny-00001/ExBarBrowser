@@ -27,6 +27,9 @@ enum class IconId {
     ChevronDown, ChevronUp, ChevronLeft, ChevronRight,
     // 状态
     Check, Add, Close, Lock, Search, Settings, Pin, Keyboard,
+    // 云/同步状态（文件列表状态列）。Cloud 是「仅在线」的回落字形 ——
+    // shell overlay 缺失（文件夹、桌面 ini 之类）时用它，而不是让状态列空着。
+    Cloud,
     // 状态栏段
     Folder, Page, Calendar, HardDrive, Eye, Tag,
     // 菜单动作
@@ -54,6 +57,16 @@ enum class IconId {
     Mirror,    // 对侧打开当前目录：指向右侧的箭头
     CopyToPane, // 复制到对侧：内容复制
     MoveToPane, // 移动到对侧：内容剪切
+    Pointer,    // 鼠标规则表：指针箭头
+    Filter,     // 筛选漏斗：列头筛选态标识
+    // 状态列的同步两档（口径同 Files / Pulse：E895 是 MDL2 的 Sync，E7BA 是 Warning）。
+    // 追加在末尾：IconId 没有持久化（配置里存的是名字），加在尾部不会挪动既有值。
+    Sync,       // 同步中：环形双箭头
+    Warning,    // 同步出错：三角感叹号
+    // 状态列再补两档：资源管理器用「圈内勾」区分"始终保留"，用「禁止」表示
+    // "provider 已排除"。裸勾留给"此设备可用"，三者靠形状分级而不是只靠颜色。
+    StatusCheck, // 始终保留：圈内勾（F13E StatusCircleCheckmark）
+    Blocked,     // 已排除：禁止（E733 Blocked）
 };
 
 // id -> 字形（码位）。未登记的 id 返回兜底字形（放大镜，必然存在）。

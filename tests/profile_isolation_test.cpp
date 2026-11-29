@@ -67,7 +67,9 @@ int main() {
     Expect(tf::Exists(tf::Join(a, L"state\\session.json")), "状态落在 a\\state");
     cfg.SetProfileDir(b);
     cfg.Load();
-    Expect(cfg.s().viewMode == 3, "换目录后配置重置为默认（没串 profile）");
+    // 默认值随 2026-11-27 视图策略改造改为「详细信息(5)」；本用例只验证 profile 隔离，
+    // 不验证默认值本身 —— 默认值由 config_roundtrip_test 的出厂断言负责。
+    Expect(cfg.s().viewMode == 5, "换目录后配置重置为默认（没串 profile）");
     cfg.mutableSettings().viewMode = 1;
     cfg.Save();
     Expect(tf::Exists(tf::Join(b, L"data\\settings.json")), "第二次写盘落在 b\\data");

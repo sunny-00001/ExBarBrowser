@@ -109,10 +109,11 @@ const wchar_t* GlyphFace() {
 
 }  // namespace detail
 
-void DrawGlyph(HDC hdc, wchar_t glyph, RECT rc, int px, COLORREF clr, UINT align) {
+void DrawGlyph(HDC hdc, wchar_t glyph, RECT rc, int px, COLORREF clr, UINT align,
+               int weight) {
     if (px < 8) px = 8;
     int saved = SaveDC(hdc);
-    HFONT f = detail::GetUiFont(px, FW_NORMAL, detail::GlyphFace());
+    HFONT f = detail::GetUiFont(px, weight, detail::GlyphFace());
     HFONT of = static_cast<HFONT>(SelectObject(hdc, f));
     SetTextColor(hdc, clr);
     SetBkMode(hdc, TRANSPARENT);
@@ -122,13 +123,17 @@ void DrawGlyph(HDC hdc, wchar_t glyph, RECT rc, int px, COLORREF clr, UINT align
 }
 
 void DrawChevron(HDC hdc, int cx, int cy, int px, COLORREF clr, int dir) {
-    // 直接查字形表（ico::Glyph），不经任何名字层
+    // 直接查字形表（ico::Glyph），不经任何名字层。
+    // dir==0 用 ChevronRight：此前写的是 ChevronLeft，靠"字形表左右码位写反"才看着朝右，
+    // 码位修正后必须跟着改成 Right，否则全工程的展开器会集体指向左边。
     const ico::IconId id = dir < 0 ? ico::IconId::ChevronUp
-                                   : (dir == 0 ? ico::IconId::ChevronLeft
+                                   : (dir == 0 ? ico::IconId::ChevronRight
                                                : ico::IconId::ChevronDown);
     wchar_t g = ico::Glyph(id);
     RECT r{cx - px, cy - px, cx + px, cy + px};
-    DrawGlyph(hdc, g, r, px, clr, DT_CENTER | DT_VCENTER);
+    // FW_SEMIBOLD：伪粗体，把笔画从 2px 抬到 3px，对齐导航树的 TVP_GLYPH 位图。
+    // 600/700/900 输出一致（图标字体无 bold 面，GDI 合成），取最小的那个。
+    DrawGlyph(hdc, g, r, px, clr, DT_CENTER | DT_VCENTER, FW_SEMIBOLD);
 }
 
 HICON StockIcon(int siid, bool small) {
@@ -163,12 +168,60 @@ void DrawIconVCentered(HDC hdc, HICON hIcon, int x, int top, int bottom, int slo
     DrawIconEx(hdc, x, top + ((bottom - top) - px) / 2, hIcon, px, px, 0, nullptr, DI_NORMAL);
 }
 
+void DrawBitmapAlpha(HDC hdc, HBITMAP bmp, int bmpW, int bmpH, const RECT& dst) {
+    if (!hdc || !bmp || bmpW <= 0 || bmpH <= 0) return;
+    const int w = dst.right - dst.left;
+    const int h = dst.bottom - dst.top;
+    if (w <= 0 || h <= 0) return;
+    HDC mem = CreateCompatibleDC(hdc);
+    if (!mem) return;
+    HGDIOBJ old = SelectObject(mem, bmp);
+    // HALFTONE：96→144 这种非整数倍缩放不做插值会掉像素（图标边角发毛）。
+    // 它的刷原点必须显式对齐到 0，否则同一张图在不同目标位置会有一像素相位差，
+    // 相邻格子看起来"抖"。用完还原，别把 HALFTONE 漏给调用方的 DC。
+    const int oldStretch = SetStretchBltMode(hdc, HALFTONE);
+    POINT oldOrg{};
+    SetBrushOrgEx(hdc, 0, 0, &oldOrg);
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    // GdiAlphaBlend 在 gdi32（不是 msimg32 的 AlphaBlend）—— 不新增链接库。
+    GdiAlphaBlend(hdc, dst.left, dst.top, w, h, mem, 0, 0, bmpW, bmpH, bf);
+    SetBrushOrgEx(hdc, oldOrg.x, oldOrg.y, nullptr);
+    SetStretchBltMode(hdc, oldStretch);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+}
+
 void FillRectColor(HDC hdc, const RECT& rc, COLORREF color) {
     if (HBRUSH b = CachedBrush(color)) FillRect(hdc, &rc, b);
 }
 
 void FrameRectColor(HDC hdc, const RECT& rc, COLORREF color) {
     if (HBRUSH b = CachedBrush(color)) FrameRect(hdc, &rc, b);
+}
+
+void FrameRoundColor(HDC hdc, const RECT& rc, int radius, COLORREF color) {
+    // 与 FillRound 同一套退化规则：装不下圆角就画直角，绝不交给 RoundRect 自己发挥
+    // （半径超过半边宽高时它画出来的形状既不是圆角也不是直角）。
+    if (radius <= 0 || rc.right - rc.left < radius * 2 || rc.bottom - rc.top < radius * 2) {
+        FrameRectColor(hdc, rc, color);
+        return;
+    }
+    HPEN pen = CreatePen(PS_SOLID, 1, color);
+    if (!pen) {
+        FrameRectColor(hdc, rc, color);
+        return;
+    }
+    HGDIOBJ op = SelectObject(hdc, pen);
+    HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    // RoundRect 的右/下边界是开区间：传 rc.right / rc.bottom 才是贴边的 1px 框
+    // （与 FrameRect 的绘制范围一致，换成 -1 会让右边和下边各少半像素）。
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(pen);
 }
 
 void FillRound(HDC hdc, const RECT& rc, COLORREF color, int radius) {
@@ -184,6 +237,42 @@ void FillRound(HDC hdc, const RECT& rc, COLORREF color, int radius) {
         SelectObject(hdc, op);
         SelectObject(hdc, ob);
     }
+}
+
+void ApplyRoundRegion(HWND hwnd, int width, int height, int radius) {
+    if (!hwnd) return;
+    if (radius < 1 || width < 2 || height < 2) {
+        SetWindowRgn(hwnd, nullptr, TRUE);
+        return;
+    }
+    // 实测：CreateRoundRectRgn(0,0,10,10,4,4) 的区域只有 9x9，比同参数的
+    // CreateRectRgn 少 1px；传 width+1/height+1 才正好覆盖客户区。w/h 是椭圆直径。
+    // 句柄交给系统（SetWindowRgn 接管），这里不能 DeleteObject。
+    HRGN rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+    if (rgn) SetWindowRgn(hwnd, rgn, TRUE);
+}
+
+void FillPoly(HDC hdc, const POINT* pts, int count, COLORREF color) {
+    if (!hdc || !pts || count < 3) return;
+    HBRUSH b = CachedBrush(color);
+    if (!b) return;
+    HGDIOBJ ob = SelectObject(hdc, b);
+    HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
+    Polygon(hdc, pts, count);
+    SelectObject(hdc, op);
+    SelectObject(hdc, ob);
+}
+
+void FramePoly(HDC hdc, const POINT* pts, int count, COLORREF color, int thickness) {
+    if (!hdc || !pts || count < 3) return;
+    if (thickness < 1) thickness = 1;
+    HPEN pen = CachedPen(color, thickness);
+    if (!pen) return;
+    HGDIOBJ op = SelectObject(hdc, pen);
+    HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    Polygon(hdc, pts, count);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
 }
 
 void DrawSeparator(HDC hdc, const RECT& rc, bool vertical, COLORREF color, int thickness) {
@@ -234,6 +323,30 @@ int EditLineHeight(HDC hdc, HFONT font, int fallbackPx) {
     TEXTMETRICW tm{};
     if (!GetTextMetricsW(hdc, &tm) || tm.tmHeight <= 0) return even(fallbackPx);
     return even(static_cast<int>(tm.tmHeight));
+}
+
+RECT CenteredEditRect(HDC hdc, HFONT font, const RECT& box, int lineH) {
+    RECT fallback = CenteredLineRect(box, lineH);
+    if (!hdc || !font) return fallback;
+    ScopedFont scoped(hdc, font);
+    TEXTMETRICW tm{};
+    if (!GetTextMetricsW(hdc, &tm) || tm.tmHeight <= 0) return fallback;
+
+    // ⚠️ 单行 EDIT 文字**贴客户区顶部**（EM_POSFROMCHAR 实测 y 恒 0）。
+    // tmInternalLeading 只影响自绘 DrawText，不影响 EDIT 客户区文字定位 ——
+    // 千万别把它当成"窗口顶到墨迹的空白"去减，那会把窗口往上推、上下更不对称。
+    // 真相：窗口高 lineH，墨迹只占 inkH，多出的空白全在窗口**下方**。
+    // 所以居中对象是墨迹：窗口顶 = 框顶 + (框高 - 墨迹高)/2，窗口高仍给 lineH
+    // （保证文字/高亮/光标不被裁剪）。这样墨迹在框里上下留白才相等。
+    int inkH = static_cast<int>(tm.tmAscent) - static_cast<int>(tm.tmInternalLeading) +
+               static_cast<int>(tm.tmDescent);
+    if (inkH <= 0 || inkH > lineH) inkH = lineH;
+    const int boxH = box.bottom - box.top;
+    int top = box.top + (boxH - inkH) / 2;
+    const int maxTop = box.bottom - lineH;
+    if (top > maxTop) top = maxTop;
+    if (top < box.top) top = box.top;
+    return {box.left, top, box.right, top + lineH};
 }
 
 void DrawTextRow(HDC hdc, HFONT font, const std::wstring& text, const RECT& rc, COLORREF color,
@@ -324,6 +437,13 @@ void PaintBuffered(HWND hwnd, COLORREF bg, const std::function<void(HDC, const R
         return;
     }
 
+    // 底色永远是实色：浅色自绘材质已下线，SurfaceBackgroundFill 不再返回
+    // CLR_INVALID（深色材质的"底色"是纯黑遮罩，也是实色）。
+    //
+    // 【为什么仍然双缓冲】曾经有一版"不填底直接画"，是给 DirectComposition 宿主
+    // 材质准备的（等 DWM 把材质透上来）。实测 GDI 子窗口像素永远不透明，会盖住
+    // DC visual ⇒ 那样做等于什么都不画。深色材质走的是框延伸（遮罩），底色仍是
+    // 我们自己刷的黑，所以双缓冲照旧。
     HDC mem = CreateCompatibleDC(dc);
     if (!mem) {
         EndPaint(hwnd, &ps);

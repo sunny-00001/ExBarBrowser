@@ -28,10 +28,21 @@ constexpr Entry kEntries[] = {
 
     {IconId::ChevronDown, L"chevron_down", 0xE70D},
     {IconId::ChevronUp, L"chevron_up", 0xE70E},
-    {IconId::ChevronLeft, L"chevron_left", 0xE76C},
-    {IconId::ChevronRight, L"chevron_right", 0xE76B},
+    // 左右两个码位**曾经写反**（Left 记成 E76C、Right 记成 E76B），一直没被发现，
+    // 因为面包屑分隔符与 DrawChevron(0) 恰好都按"错的映射"写，两个错误互相抵消
+    // 看着是对的。2026-11-29 加行内折叠按钮时暴露出来：按名字选 ChevronRight
+    // 画出来是「‹」。已用 tmp_glyph_probe.cpp 把字形渲染成 ASCII art 实证：
+    //   U+E76B → 「<」（顶/底行墨迹在右、中间行在左）
+    //   U+E76C → 「>」（顶/底行墨迹在左、中间行在右）
+    // 不要再凭记忆改回来；要改先跑探针。
+    {IconId::ChevronLeft, L"chevron_left", 0xE76B},
+    {IconId::ChevronRight, L"chevron_right", 0xE76C},
 
     {IconId::Check, L"check", 0xE73E},
+    // 云朵。码位经**渲染核对**确认（不是查表抄的）：0xE753 是顶部圆润隆起、
+    // 底部平直的云形；同批排除掉的 E8C8 是复制、E8B7 是文件夹、E8EC 是标签牌。
+    // 核对记录见 docs/CUSTOM-FILE-LIST-2026-11-29.md §14.4。
+    {IconId::Cloud, L"cloud", 0xE753},
     {IconId::Add, L"add", 0xE710},        // 新建标签的 ＋（曾由 tab_strip 折线自绘）
     {IconId::Close, L"close", 0xE711},
     {IconId::Lock, L"lock", 0xE72E},
@@ -94,6 +105,12 @@ constexpr Entry kEntries[] = {
     {IconId::Mirror, L"mirror", 0xE75F},             // 右向箭头：对侧打开
     {IconId::CopyToPane, L"copy_to_pane", 0xE8C8},   // 内容复制：复制到对侧
     {IconId::MoveToPane, L"move_to_pane", 0xE865},   // 内容移动：移动到对侧
+    {IconId::Pointer, L"pointer", 0xE8C7},           // 鼠标指针
+    {IconId::Filter, L"filter", 0xE71C},             // 筛选漏斗（列头筛选态）
+    {IconId::Sync, L"sync", 0xE895},                 // 同步中（状态列）
+    {IconId::Warning, L"warning", 0xE7BA},           // 同步出错（状态列）
+    {IconId::StatusCheck, L"status_check", 0xF13E},  // 始终保留：圈内勾（状态列）
+    {IconId::Blocked, L"blocked", 0xE733},           // 已排除：禁止（状态列）
 };
 
 constexpr wchar_t kFallback = 0xE721;   // 放大镜：必然存在的字形

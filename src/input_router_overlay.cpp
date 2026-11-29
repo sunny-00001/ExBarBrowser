@@ -19,6 +19,7 @@
 // 按键层吞掉还有个附带好处：输入法根本收不到这些键，不会出现"打 g 弹出
 // 拼音候选框"的干扰。
 #include <algorithm>
+#include <cwctype>
 
 #include "commands.h"
 #include "input_router.h"   // 配置经 InputConfig 注入（cfg_），不直接 include config.h（R15）
@@ -103,14 +104,20 @@ bool InputRouter::FeedSequence(const std::wstring& token) {
     SequenceMachine::Result r = seq_.Feed(token, &cmd);
     LogDbg(L"[seq] token=%s prefix='%s' result=%d cmd=%s", token.c_str(), seq_.prefix().c_str(),
            static_cast<int>(r), cmd.c_str());
+    // 只有字母进回落缓冲：键入定位（OnChar）比的是项名首字母，数字/符号 token
+    // 混进来会让重放的串永远匹配不到任何项（反而把真字母冲掉）。
+    const bool letter = token.size() == 1 && iswalpha(static_cast<wint_t>(token[0]));
     switch (r) {
     case SequenceMachine::kMatched:
+        // 真变成命令了：这些字母的用途已经兑现，别再回落成键入定位。
+        seqLetters_.clear();
         hint_.Hide();
         overlay_.Close();
         KillTimer(main_, kSeqTimer);
         CommandBus::Get().InvokeByNameLegacy(cmd, L"", Actor::Seq());
         return true;
     case SequenceMachine::kPending:
+        if (letter) seqLetters_.push_back(token[0]);
         ShowSequenceHint();
         SetTimer(main_, kSeqTimer, static_cast<UINT>(cfg_->SeqTimeoutMs()), nullptr);
         return true;
@@ -118,10 +125,29 @@ bool InputRouter::FeedSequence(const std::wstring& token) {
         hint_.Hide();
         overlay_.Close();
         KillTimer(main_, kSeqTimer);
+        // 【为什么在这里还】"g 后面按错一个键"= 用户根本不是在敲序列。原设计是
+        // 整体吞掉（避免误触该键自己的命令），代价是这两个字母全丢。对文件列表
+        // 而言丢的是键入定位。放回 WM_CHAR 让它落到 OnChar 即可 —— 不触发任何
+        // 命令（命令走 WM_KEYDOWN + 输入路由，与字符流是两条路）。
+        // 失配的那个键也算进去（"fx" 就是用户敲的前缀），否则重放出来只有 "f"。
+        if (letter) seqLetters_.push_back(token[0]);
+        ReplaySeqLetters();
         return true;
     default:
         return false;
     }
+}
+
+void InputRouter::ReplaySeqLetters() {
+    if (seqLetters_.empty()) return;
+    const std::wstring letters = seqLetters_;
+    seqLetters_.clear();
+    HWND target = seqLettersFocus_;
+    if (!target || !IsWindow(target)) return;
+    // 走 WM_CHAR 而不是 WM_KEYDOWN：键入定位（CustomFileListView::OnChar / shell
+    // DefView 的 type-ahead）都是字符语义；再走一次 WM_KEYDOWN 会被输入路由二次
+    // 解析，又回到序列机，成了死循环。
+    for (wchar_t c : letters) PostMessageW(target, WM_CHAR, static_cast<WPARAM>(c), 1);
 }
 
 bool InputRouter::SeqKeyFeed(const std::wstring& prefix) {

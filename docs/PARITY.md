@@ -186,6 +186,12 @@ mod 的 25 条 + 本工程新增的 11 条命令（10 条确定式 `Fs*` + `Shif
 **图标缩放（`Ctrl+滚轮` → `view.zoom`，视图菜单 →「图标大小…」 → `view.zoom.choose`）**、
 预览窗格开关（`FWF_SHOWPREVIEWPANE`，用户意图跨目录保持）。
 
+**自绘文件列表的 8 档视图（2026-11-29）**：开启 `customFileList` 后，自绘层不再固定为详细信息——
+它自己绘制超大/大/中/小图标、列表、平铺、内容七种形态，与详细信息一起对齐 `viewmode::kModes`
+的全部 8 档。`view.mode`（含 `Ctrl+Shift+1..8`、`view.mode.remember/forget/apply.all`）
+同时驱动 shell 视图与自绘层，档位真相仍只有一份（Config + 每目录覆盖表），不新增命令或配置键。
+图标当前取系统 16/32px 缓存，缩略图（`IShellItemImageFactory`）尚未接入。
+
 **最小双栏（2026-11-22，+3 条）**：一个标签持两个窗格，各有独立 `ShellView`、
 历史、搜索来源和状态；右窗格按需创建，隐藏也保留目录/历史。
 `view.dualpane.toggle`（`Ctrl+F6`）开合双栏，`view.pane.next`（`F6`）切活动窗格，

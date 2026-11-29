@@ -1,4 +1,4 @@
-// 「有效键位」的唯一推导实现：把键位表 + 用户覆盖推导成**按下真能触发**的一组组合键。
+// 「有效键位」的唯一推导实现：把键位表推导成**按下真能触发**的一组组合键。
 //
 // 【为什么必须抽出来】这件事以前只写在 InputRouter::BuildBindings() 里，于是
 // "谁按得出来"只有输入端知道。菜单要在行右端显示快捷键（Win32 / Explorer /
@@ -8,7 +8,7 @@
 //     它永远"看起来对"。
 //   · 把推导抽成纯函数，输入端与菜单都调它 → 显示的键与生效的键同源。
 //
-// 【为什么是纯函数】推导只依赖 (Keymap, 覆盖表) 两个入参，不碰窗口/不读注册表，
+// 【为什么是纯函数】推导只依赖 Keymap 一个入参，不碰窗口/不读注册表，
 // 于是可以单测：喂一份键位表，断言"保留键被剔除""先到先得""未实现命令不入表"。
 // 这三条判据正是"显示与生效不一致"的全部成因。
 #pragma once
@@ -20,10 +20,11 @@
 #include "commands.h"   // CommandDef / HasRequiredArgs（判定"空参做不出这一行"）
 #include "keymap.h"
 
-// 用户覆盖表里表示"显式解绑"的哨兵值。空字符串做不到这件事：
+// keymap.json 里表示"显式解绑"的哨兵值。空字符串做不到这件事：
 // BuildBindings 见到空键会退到系统默认键，用户点了"清除"却发现键又回来了。
-// 【归属】这是键位推导（本模块）的契约，不是配置存储的 —— input 层要用它，
-// 又不能因此 include config.h（R15），故常量定在这里，config.h 反向转发。
+//
+// 【归属】这是键位表的契约（keymap.json 里 key 写成 "-" 就是这个意思），
+// 推导层与配置层共用同一个常量，避免两处各写一个 "-" 字面量。
 constexpr wchar_t kHotkeyDisabled[] = L"-";
 
 namespace keybinding {
@@ -32,35 +33,30 @@ namespace keybinding {
 struct Binding {
     KeyChord chord;       // 解析后的组合键
     std::wstring spec;    // 命令规格，可能带内联参数（"ViewMode:3"）
-    std::wstring setting; // 配置键（hotkeyXxx），"清除"覆盖以它为键
+    std::wstring setting; // 配置键（hotkeyXxx）
     std::wstring scope;   // UI 作用域（CommandDef::scopeUi），"标签栏裸键"判定要用
 };
-
-// 用户覆盖表：setting -> key。哨兵 kHotkeyDisabled 表示**显式解绑**
-// （不能回落到系统默认键，否则用户点了"清除"却发现键又回来了）。
-using Overrides = std::vector<std::pair<std::wstring, std::wstring>>;
 
 // 单条键位的**当前生效文本**（"Ctrl+Shift+T"），空串 = 这条命令现在按不出来。
 //
 // 【什么时候需要它】Effective 给的是"一组组合键"，用于判定谁能触发；
 // 而快捷键管理器要逐行显示**配置里那一条**写成什么（包括显式解绑的"-"）。
-// 两者用的是同一条解析规则（覆盖优先、空则回落系统原生键、哨兵=解绑），
+// 两者用的是同一条解析规则（表内值 → 系统原生键 → 哨兵=解绑），
 // 所以规则本身只能有一份 —— 这里就是它的单条形态，Effective 内部也调它。
 //
 // 返回值约定（调用方据此决定显示"（未绑定）"还是键名）：
-//   · 用户覆盖为哨兵 kHotkeyDisabled → 返回 kHotkeyDisabled（"-"），表示显式解绑；
-//   · 否则返回覆盖值 / 表内值 / 系统原生键中第一个非空者；都没有则空串。
-std::wstring ResolveKey(const std::wstring& setting, const std::wstring& keyInTable,
-                        const Overrides& overrides);
+//   · 表内值是哨兵 kHotkeyDisabled → 返回 kHotkeyDisabled（"-"），表示显式解绑；
+//   · 否则返回表内值 / 系统原生键中第一个非空者；都没有则空串。
+std::wstring ResolveKey(const std::wstring& setting, const std::wstring& keyInTable);
 
 // 推导生效组合键集合。规则（顺序即优先级）：
 //
-//   1. 覆盖表优先于键位表默认值；哨兵值 = 解绑，跳过；
+//   1. 表内值为哨兵 → 解绑，跳过；
 //   2. 空键回落到系统原生键（SystemKeyFor）；
 //   3. 系统保留键（chord::IsReserved）剔除 —— 它们永远轮不到本程序；
 //   4. 命令未实现 / 名字查不到 → 跳过（显示了也执行不了）；
 //   5. **先到先得**：同一组合键第二次出现即丢弃（与 mod 的 orderDispatch 同口径）。
-std::vector<Binding> Effective(const Keymap& km, const Overrides& overrides);
+std::vector<Binding> Effective(const Keymap& km);
 
 // 按**命令身份**取显示文案 —— 菜单唯一的取数入口。
 //
@@ -78,7 +74,7 @@ std::vector<Binding> Effective(const Keymap& km, const Overrides& overrides);
 std::wstring TextForCmd(CmdId id, const std::wstring& arg, const Keymap& km,
                         const std::vector<Binding>& chords, bool allowSequences);
 std::wstring TextForCmd(CmdId id, const std::wstring& arg, const Keymap& km,
-                        const Overrides& overrides, bool allowSequences);
+                        bool allowSequences);
 
 // 序列键文本的显示口径（"t b" → "T B"）—— 菜单与快捷键管理器共用一份，
 // 否则两处大小写不一致，用户会以为显示的是两个不同的键。
@@ -101,8 +97,7 @@ std::wstring TextFor(const std::wstring& spec, const Keymap& km,
                      const std::vector<Binding>& chords, bool allowSequences);
 
 // 便利版：自己推一遍 Effective（菜单只显示一次、不需要复用集合时用它）。
-std::wstring TextFor(const std::wstring& spec, const Keymap& km, const Overrides& overrides,
-                     bool allowSequences);
+std::wstring TextFor(const std::wstring& spec, const Keymap& km, bool allowSequences);
 
 // 「这个键按下后做不出这一行的效果」判定（Effective / TextFor 内部用它挡谎）。
 //

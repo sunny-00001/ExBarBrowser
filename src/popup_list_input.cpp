@@ -319,6 +319,13 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWOR
             PickRow(st, h, vi);                // 行主体：导航
             return 0;
         }
+        // 折叠段：点可展开行 = 就地展开/收起，**不关菜单**（见 PopupExpand）。
+        // 必须挡在 PickRow 之前 —— 那一行带的动作号（kActGroup 之类）是给
+        // "万一没人接管"留的占位，真语义是"切换展开态"。
+        if ((*st->rows)[static_cast<size_t>(idx)].expandable) {
+            ToggleFlatExpand(st, idx);
+            return 0;
+        }
         PickRow(st, h, idx);
         return 0;
     }
@@ -370,8 +377,19 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWOR
             return 0;
         }
         if (w == VK_RETURN || w == VK_SPACE) {
-            if (st->curSel >= 0) PickRow(st, h, st->curSel);
-            else {
+            if (st->curSel >= 0) {
+                // 折叠段：回车/空格 = 切换展开态，不提交、不关窗（与鼠标同语义）。
+                if (!st->treeMode && (*st->rows)[static_cast<size_t>(st->curSel)].expandable) {
+                    const int keep = st->curSel;
+                    ToggleFlatExpand(st, keep);
+                    // RESETCONTENT 清掉了光标，键盘展开后要恢复选中行
+                    st->curSel = keep;
+                    SendMessageW(h, LB_SETCURSEL, static_cast<WPARAM>(keep), 0);
+                    InvalidateRect(h, nullptr, FALSE);
+                    return 0;
+                }
+                PickRow(st, h, st->curSel);
+            } else {
                 st->done = true;
                 PostMessageW(st->self, WM_CLOSE, 0, 0);
             }

@@ -30,13 +30,30 @@ HFONT GetUiFont(int heightPx, int weight, const wchar_t* face);
 const wchar_t* GlyphFace();   // 优先 Segoe Fluent Icons（Win11），回落 MDL2（Win10）
 }  // namespace detail
 
+// weight 默认 FW_NORMAL —— 只有折叠符要加粗，普通图标保持原样。
+// 【为什么能加粗】Segoe Fluent Icons / MDL2 都**没有 bold 面**，GDI 对无 bold 面的
+// TrueType 会做伪粗体合成（embolden）。实测 weight 600/700/900 输出完全一致
+// （px=12 时 ink 20→30、每行最大连续墨迹 2→3px），说明是合成而非真字体面 ——
+// 所以"选 600 还是 700"没有区别，取最小的 FW_SEMIBOLD。
+// 这条曲线与系统 TVP_GLYPH 位图逐档吻合（slot 16→3px、20→4px、24→5px），
+// 折叠符靠它和导航树对齐，见 DrawChevron。普通图标不要传 weight。
 void DrawGlyph(HDC hdc, wchar_t glyph, RECT rc, int px, COLORREF clr,
-               UINT align = DT_CENTER | DT_VCENTER);
+               UINT align = DT_CENTER | DT_VCENTER, int weight = FW_NORMAL);
 // 推荐入口：不写码位。语义全在 ico::IconId 里，改字形只动 icon_glyph.cpp。
 inline void DrawGlyph(HDC hdc, ico::IconId id, RECT rc, int px, COLORREF clr,
-                      UINT align = DT_CENTER | DT_VCENTER) {
-    DrawGlyph(hdc, ico::Glyph(id), rc, px, clr, align);
+                      UINT align = DT_CENTER | DT_VCENTER, int weight = FW_NORMAL) {
+    DrawGlyph(hdc, ico::Glyph(id), rc, px, clr, align, weight);
 }
+// 折叠/展开箭头（chevron）的**唯一绘制入口**。
+//   dir < 0 → 向上   dir == 0 → 向右   dir > 0 → 向下
+// (cx, cy) 是字形中心；px 既是字号也是半个框宽（框为 cx±px）。
+// 【为什么只许走这里】三态方向的"语义 → 字形"映射只写一次。以前调用方各自
+// DrawGlyph(ChevronRight/ChevronDown) 散落三处，字形表里左右码位写反时三处一起错，
+// 而且和面包屑、弹层展开器的观感对不上。要换形状只改这一个函数。
+// 【粗细】内部固定 FW_SEMIBOLD。导航树的折叠符是系统 TVP_GLYPH 位图，笔画 3–4px；
+// 字体字形在 FW_NORMAL 下只有 2px，同屏看就是"列表的比树上的细一档"（实测：
+// nav tree 每行墨迹 3–4px，custom list 2px）。伪粗体把它抬到 3px，与位图对齐。
+// 这是唯一改动 —— 不引入 DrawThemeBackground、不丢颜色令牌、不丢 hover。
 void DrawChevron(HDC hdc, int cx, int cy, int px, COLORREF clr, int dir = 1);
 
 HICON StockIcon(int siid, bool small);
@@ -57,6 +74,15 @@ void DrawIconCentered(HDC hdc, HICON hIcon, const RECT& rc, int slotPx);
 // 左对齐版（前导图标：x 固定，垂直居中）。同一套规则。
 void DrawIconVCentered(HDC hdc, HICON hIcon, int x, int top, int bottom, int slotPx);
 
+// ---- 位图绘制：32bpp 带 alpha 的 shell 图标位图（大图标档用）----
+// 【为什么需要第二个原语】DrawIconCentered 吃的是 HICON，而系统图标缓存只有
+// 16/32 两档，且那条规则是"槽是上限、不放大"。96/256 的格子想要真尺寸图标，
+// 只能从 IShellItemImageFactory 取 HBITMAP（ico::Sized），它带 alpha、没有 HICON
+// 的 1bpp mask。于是这里按 alpha 混合画，而不是 DrawIconEx。
+// 【为什么必须收在这一处】CreateCompatibleDC 全仓只允许出现在本文件
+// （check_components 的规则）；缩放质量（HALFTONE + 刷原点对齐）也只有一份实现。
+void DrawBitmapAlpha(HDC hdc, HBITMAP bmp, int bmpW, int bmpH, const RECT& dst);
+
 // 注：这里曾有 FontPx / Scale / IconSize 三个"DPI 换算"入口，全部零调用 ——
 // 真实缩放一律走 Theme::S()（它对 dpi 的默认值处理在同一处）。三个入口已于
 // 2026-11-20 删除：一个概念两个公式是"两套观感"的成因，不是解法。
@@ -64,6 +90,23 @@ void DrawIconVCentered(HDC hdc, HICON hIcon, int x, int top, int bottom, int slo
 
 void FillRectColor(HDC hdc, const RECT& rc, COLORREF color);
 void FrameRectColor(HDC hdc, const RECT& rc, COLORREF color);
+// 1px 圆角描边（Win11 的输入框/选中块都是 4px 圆角）。
+// 【为什么和 FrameRectColor 并存而不是替代】直角框走缓存的 1px 画刷、不建 GDI 对象，
+// 是每帧都在跑的热路径；圆角只能走画笔，多两次 SelectObject。两者语义相同、代价不同，
+// 所以各留一个入口，而不是让所有框都付圆角的钱。
+// 半径小于 1 或框装不下圆角时**退化成直角框**（与 FillRound 的退化规则一致）。
+void FrameRoundColor(HDC hdc, const RECT& rc, int radius, COLORREF color);
+
+// 多边形填充 / 描边（斜切标签的轮廓用它画）。
+//
+// 【为什么需要】GDI 的 RoundRect 只能表达"四角圆角矩形"。斜切标签的轮廓是
+// 「水平顶边 + 两条三次贝塞尔凸弧侧边」，顶角处两条边相交成**尖角** ——
+// 没有任何圆角原语能画出来，只能走多边形。轮廓点由调用方给：形状是业务知识
+// （tab_shape.h），绘制层只负责把它画出来。
+//
+// GDI 的 Polygon 会自动闭合路径，所以传入的点不必首尾相接。
+void FillPoly(HDC hdc, const POINT* pts, int count, COLORREF color);
+void FramePoly(HDC hdc, const POINT* pts, int count, COLORREF color, int thickness = 1);
 // 进程退出时统一释放绘制层持有的 GDI 句柄（字体池 + 实色画刷/画笔缓存）。
 // 不在此期间仍有窗口在绘制；主流程只在 App::Run 返回后调用。
 void ClearGdiCaches();
@@ -97,6 +140,11 @@ COLORREF MixColor(COLORREF fg, COLORREF bg, int t);
 // 这套两套观感的真实成因。半径由调用方给（一般用 Theme::radius_btn）。
 void FillRound(HDC hdc, const RECT& rc, COLORREF color, int radius);
 
+// 窗口级圆角裁剪：把整窗（含子控件）裁成圆角区域。与 FillRound/FrameRoundColor
+// 同属"圆角形状"原语，但作用于窗口管理器层 —— 画出来的圆角描边会被满铺的子控件
+// 盖掉，只有 region 能真正裁掉四角。radius<=0 时清空 region 回到直角（开关关闭）。
+void ApplyRoundRegion(HWND hwnd, int width, int height, int radius);
+
 // 分隔线（1px 横/竖）。以前 7 处各自 CreatePen + MoveToEx + LineTo + DeleteObject。
 // vertical=true 时用 rc.left 作 x 画竖线；否则用 rc.top 作 y 画横线。
 void DrawSeparator(HDC hdc, const RECT& rc, bool vertical, COLORREF color, int thickness = 1);
@@ -122,6 +170,14 @@ inline RECT CenteredLineRect(const RECT& box, int lineH) {
     const int top = box.top + (boxH - h) / 2;
     return {box.left, top, box.right, top + h};
 }
+
+// 单行 EDIT 专用居中：EDIT 文字贴客户区**顶部**，顶部先有 tmInternalLeading
+// 的空白（YaHei 该值高达 5px@96dpi），再是字形墨迹。若把整段 tmHeight 矩形
+// 塞进框里居中，墨迹会明显偏下（上边距看着窄）。
+// 这里按字形墨迹（ascent - internalLeading ~ ascent+descent）居中，再把 EDIT
+// 窗口放回"贴顶"的位置：窗口顶 = 框顶 + (框高 - 墨迹高)/2 - 内部留白。
+// 取不到度量时退化为 CenteredLineRect。
+RECT CenteredEditRect(HDC hdc, HFONT font, const RECT& box, int lineH);
 
 // 选字体 → 绘制 → 还原的 RAII 收编。
 //

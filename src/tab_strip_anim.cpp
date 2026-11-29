@@ -80,7 +80,7 @@ int TabStrip::AnimDx(int index) const {
 // 被拖标签的浮层：跟随光标抬升。
 //
 // 为什么不是真半透明：GDI 的 AlphaBlend 需要 32bpp DIB，拖动期间每帧建/销
-// 位图是纯 churn；而标签栏底本来就是纯色，用 brBg 实底 + accent 描边已经能
+// 位图是纯 churn；而标签栏底本来就是纯色，用 bg 实底 + accent 圆角描边已经能
 // 读出"这一格被拿起来了"。等以后有统一的合成层再换成 alpha。
 void TabStrip::DrawDragGhost(HDC dc, const RECT& clip) {
     if (!dragging_ || dragIdx_ < 0) return;
@@ -104,13 +104,19 @@ void TabStrip::DrawDragGhost(HDC dc, const RECT& clip) {
     const int saved = SaveDC(dc);
     IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
 
-    // 本体 + 1dp accent 描边（accent 是本工程"可交互/强调"的唯一令牌）。
-    FillRect(dc, &g, theme_->brBg);
-    const int t = theme_->S(1);
-    ui::FillRectColor(dc, RECT{g.left, g.top, g.right, g.top + t}, theme_->accent);
-    ui::FillRectColor(dc, RECT{g.left, g.bottom - t, g.right, g.bottom}, theme_->accent);
-    ui::FillRectColor(dc, RECT{g.left, g.top, g.left + t, g.bottom}, theme_->accent);
-    ui::FillRectColor(dc, RECT{g.right - t, g.top, g.right, g.bottom}, theme_->accent);
+    // 本体 + accent 描边（accent 是本工程"可交互/强调"的唯一令牌）。
+    // 与静止标签同一个形状：经典样式用圆角矩形，斜切样式用同一条轮廓 ——
+    // 浮层是"这一格被拿起来了"，形状对不上会看成另一个控件。
+    const tabshape::Metrics sm = ShapeMetrics();
+    if (sm.slant) {
+        std::vector<POINT> pts;
+        tabshape::BuildOutline(g.left, w, h, sm, &pts);
+        ui::FillPoly(dc, pts.data(), static_cast<int>(pts.size()), theme_->bg);
+        ui::FramePoly(dc, pts.data(), static_cast<int>(pts.size()), theme_->accent);
+    } else {
+        ui::FillRound(dc, g, theme_->bg, theme_->radiusTab());
+        ui::FrameRoundColor(dc, g, theme_->radiusTab(), theme_->accent);
+    }
 
     ui::ScopedFont font(dc, theme_->font);
     const TabStripItem& it = items_[static_cast<size_t>(i)];

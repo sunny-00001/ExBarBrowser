@@ -6,11 +6,11 @@
 //   data\models.json       模型目录 + apiKey —— Node 服务独占
 //   data\mcp.json          外部 MCP server 清单（骨架，暂不连接）
 //   data\bookmarks.html    书签（Netscape + EXBAR_*）
-//   data\keymap.json       键位（缺失时回落到编译期内置默认）
+//   data\keymap.json       键位（唯一真相；改键直接写这里，缺失时回落到内置默认）
 //   data\mouse.json        鼠标规则（同上）
 //   state\session.json     标签/活动项/选中/双栏/每标签历史栈/命名会话
 //   state\history.json     最近访问 / 搜索历史 / 关闭标签 / 搜索域
-//   state\tabs.json        锁定 / 固定 / 标签别名颜色 / 状态栏段 / 搜索域 / 热键覆盖
+//   state\tabs.json        锁定 / 固定 / 标签别名颜色 / 状态栏段 / 搜索域
 //   state\window.json      窗口几何（崩溃前最多丢 sessionSaveDelayMs）
 //   logs\audit.jsonl       命令审计（规范格式）+ audit.log（legacy 镜像）
 //   logs\events.jsonl      事件流（与审计同一 trace）
@@ -38,10 +38,12 @@
 #include <utility>
 #include <vector>
 
+#include "custom_file_list_prefs.h"   // customlist::Prefs：自绘列头偏好
 #include "json.h"
-#include "key_binding.h"   // kHotkeyDisabled（哨兵唯一来源；定义在键位推导层，这里转发）
 #include "layout_limits.h"   // 栏宽上下限与默认值（与 UI 拖动范围同一份）
 #include "tab_set.h"   // core::kTabColorCount：TabMeta::color 的取值上界
+#include "tab_shape.h"  // tabshape::kClassic / kSlant：标签形状的稳定标识
+#include "view_mode_policy.h"   // viewmodepolicy::Prefs：视图模式优先级策略偏好
 
 // 状态栏段集合的**规范形**：升序 + 去重。
 //
@@ -102,6 +104,7 @@ struct Settings {
     // 各栏自己的手感项（都放在 bars / view 分组，避免"只有显隐算设置"）。
     int navBarSearchWidth = 200;       // 导航栏搜索框总宽
     int navBarAddressMinWidth = 160;   // 地址框低于此宽就收起搜索框
+    bool navBarEditCaretAtEnd = false; // 地址栏进入编辑时光标落末尾（默认整条全选）
     int bookmarkBarTooltipWidth = 600; // 书签提示窗最大宽
     // 书签栏滚轮一格走多远（逻辑像素）。以前写死 48（≈三个字宽）：
     // 书签条目宽窄差异大，"一格跳过一条"与"一格挪一点点"都有人要。
@@ -158,6 +161,9 @@ struct Settings {
     // 落盘值会被人手改，中文或下标都撑不住一次枚举增删。
     std::wstring themeMode = L"system";   // system / dark / light
 
+    // 亚克力材质效果：布尔开关，出厂关，只在深色生效（浅色下会洗没深色文字）；云母两档已下线 ⇒ 只剩"亚克力/不用"。
+    bool acrylicBackdrop = false;
+
     // 序列键
     bool seqEnabled = true;
     int seqTimeoutMs = 3000;
@@ -200,29 +206,26 @@ struct Settings {
     // 用户常疑惑"明明存了 20 条却只看到 15 条"——现在这个数也可调。
     int searchHistoryMenuRows = 15;  // 搜索历史下拉行数（5..50）
 
-    // 新标签位置："after_current" = 当前标签右侧；"end" = 最右。
-    // 旧版本的 "right" 已归一成 "end"（它一直被标成"最右"，读入时纠正）。
+    // 新标签位置：after_current = 当前标签右侧；end = 最右（旧值 right 归一成 end）。
     std::wstring tabNewPos = L"end";
     // 关闭窗口且标签数 > 1 时先确认。默认开：多标签是一次上下文，
     // 误按 Alt+F4 的代价比多一次点击高。最后一个标签关闭（= 退出）不弹。
     bool confirmCloseTabs = true;
-    // 只有一个标签时是否隐藏标签栏。
-    //
-    // 【为什么需要】单标签下标签栏只显示一条"当前目录"，占掉 26px 高度却
-    // 提供零信息 —— 垂直空间紧张（小屏/多窗口并排）时这 26px 很值钱。
-    // Opus / Edge / Firefox 都有同款选项。默认关（与既有观感一致，不惊喜）。
-    //
-    // 【语义边界】"只有一个标签"指 tabSet_.Count() == 1；新建第二个标签时
-    // 标签栏必须立刻出现，所以这个判断要进 Layout 的几何指纹（见 app_layout.cpp
-    // 的 LayoutKey.showBits），否则切到单标签时不会重排。
+    // 只有一个标签时是否隐藏标签栏（Opus/Edge/Firefox 同款省空间选项）。
+    // 判断必须进 Layout 的几何指纹（app_layout.cpp 的 LayoutKey.showBits），
+    // 否则新建第二个标签时不会重排。默认关，与既有观感一致。
     bool hideTabBarWhenSingle = false;
 
-    // 标签宽度（逻辑像素）。默认 112–230 与旧行为一致；紧凑=80/160，
-    // 宽松=140/320。固定标签不吃这两个值（恒为图标宽）。
+    // 圆角矩形总开关：开 = 栏内可点元素用 1px 圆角描边 + 圆角底（地址栏同款）；
+    // 关 = 所有半径归零，FillRound/FrameRoundColor 自动退化成直角（旧观感）。
+    bool roundedCorners = true;
+
+    // 标签宽度（逻辑像素）：默认 112–230；紧凑=80/160，宽松=140/320。固定标签不吃这两值。
     int tabMinWidth = 112;
     int tabMaxWidth = 230;
-    // 拖拽标签到条边缘时的自动滚动步进周期（毫秒）。以前写死 30ms —— 标签多时
-    // "滚太快冲过头 / 滚太慢够不着"是真实手感问题，注释里也承认是折中值。
+    // 标签形状：classic = 经典圆角矩形（默认）；slant = 斜切顶角 + 凸弧侧边。
+    std::wstring tabShape = tabshape::kClassic;
+    // 拖拽标签到条边缘的自动滚动步进周期（毫秒）：标签多时"滚太快/太慢"是真实手感问题。
     int tabDragScrollMs = 30;   // 标签拖拽自动滚动周期（10..200）
 
     // ---- 标签栏动效与拖出成窗（可关，也可调手感）----
@@ -238,12 +241,21 @@ struct Settings {
     // 里的「移到新窗口」。默认 18dp：越过标签栏上下边缘这么多才算"想拖出去"，
     // 太小会被横向拖动时的手抖误判。
     int tabTearOffDy = 18;
+    // 新标签默认目录（完整路径；留空=此电脑，不可打开时回落）。
+    std::wstring tabNewDefaultPath = L"";
+    // » 溢出菜单：hidden=只列看不见的 / all=列出全部。
+    std::wstring tabOverflowMenu = L"hidden";
 
-    // 视图：8 档模式下标（0..7，见 app_commands.cpp 的 kViewModes）、排序与分组
-    int viewMode = 3;
+    // 视图：8 档（0..7，view_modes.h），默认 5 详细；系统文件夹单独给 6（平铺）。
+    int viewMode = 5;
+    // 策略单独成结构（view_mode_policy.h），避免本文件逼近 500 行棘轮。
+    viewmodepolicy::Prefs viewPrefs;
     int sortMode = 0;      // 0名称 1日期 2类型 3大小
     bool sortAscending = true;
     int groupBy = 0;       // 0无 1类型 2日期 3大小
+    // 自绘文件列表：false = shell 列表（默认）；true = 自绘列头/行/选中/排序。
+    bool customFileList = false;
+    customlist::Prefs customListPrefs;
 
     // 窗格显隐（每个标签启动时套用）
     bool showNavPane = true;
@@ -329,8 +341,10 @@ struct Settings {
     // 搜索历史：最近的在前。上限见 recentLimit 同组的 searchLimit（可调）。
     std::vector<std::wstring> searchHistory;
 
-    // 快捷键覆盖：setting -> "Ctrl+Shift+T"（空串 = 显式禁用）
-    std::vector<std::pair<std::wstring, std::wstring>> hotkeyOverrides;
+    // 【键位不在这里】data/keymap.json 是键位规则的唯一真相（读写都在
+    // keymap.h/.cpp）。以前这里有一份 hotkeyOverrides 覆盖表，与 keymap.json
+    // 构成两份真相：手改 keymap.json 被覆盖表压着不生效，而"我到底改过哪些"
+    // 要去两个文件里对。覆盖表已删除，改键直接改写 keymap.json 里那条的 key 字段。
 
     // ---- AI 操作通道 ----
     // 默认开启：这是"让外部程序驱动本窗口"的能力，人机等价（命令表是唯一真源）。
@@ -468,10 +482,6 @@ public:
     void SetTabMeta(const std::wstring& path, const std::wstring& alias, int color);
     // 读：找不到返回默认（空 alias、color 0）。
     void GetTabMeta(const std::wstring& path, std::wstring* alias, int* color) const;
-    void SetHotkeyOverride(const std::wstring& setting, const std::wstring& key);
-    void ClearHotkeyOverride(const std::wstring& setting);
-    std::wstring HotkeyOverride(const std::wstring& setting) const;
-    bool HasHotkeyOverride(const std::wstring& setting) const;
 
 private:
     Config() = default;
@@ -481,9 +491,8 @@ private:
     bool loaded_ = false;
     // 进程内启动开关，不随 SetProfileDir 重置（它在 main 每次启动只设一次），也不落盘。
     bool aiForceEnabled_ = false;
-    // settings.json 存在但解析失败 → 禁止 Save 覆盖（否则用户手改打错一个逗号，
-    // 下次任何一次 Save 都会把 recentPaths / sessionPaths / lockedPaths / closedTabs /
-    // hotkeyOverrides 全部抹掉）。见 config.cpp Load() 的注释。
+    // settings.json 解析失败 → 禁止 Save 覆盖（否则一次 Save 抹掉
+    // recentPaths / sessionPaths / lockedPaths / closedTabs，见 config.cpp Load）。
     bool parseFailed_ = false;
     // 上一次 Save() 失败的原因（空 = 成功）。见 Save() 的说明：
     // 这条错误必须能被界面读到，否则"改完下次启动又变回去"永远查不出来。

@@ -1,5 +1,4 @@
 // 应用编排：窗口、布局、标签生命周期、命令注册、消息路由。
-//
 // 状态归属：标签顺序/锁定/MRU/关闭历史 -> core::TabSet；每个标签的 Shell 视图 ->
 // App::tabs_；标签图标 -> TabStrip；视觉令牌 -> Theme；键位/鼠标规则 -> InputRouter。
 #pragma once
@@ -13,6 +12,7 @@
 #include "commands.h"
 #include "common.h"
 #include "config.h"
+#include "custom_file_list.h"
 #include "file_undo.h"
 #include "aichat_panel.h"
 #include "ai_status_peek.h"
@@ -31,6 +31,7 @@
 #include "tab_set.h"
 #include "tab_strip.h"
 #include "theme.h"
+#include "host_backdrop.h"
 #include "view_stats.h"
 
 class App {
@@ -54,13 +55,12 @@ public:
 private:
     App() = default;
 
-    // 一个窗格 = 一个系统 Shell 视图 + 它自己的导航栈与视图私有状态。
-    // 双栏里两个窗格的目录可以完全不同；把历史放在标签级会让地址栏/后退栈互相串台。
-    //
-    // 【槽位与方向是两回事】槽位永远是 0/1（左右并排时 0=左 1=右，上下堆叠时 0=上 1=下）；
-    // 路径/历史/选中/视图档位全挂在**槽位**上，方向只决定这两个槽位怎么摆 —— 切方向不丢状态。
+    // 一个窗格 = 一个 Shell 视图 + 自己的导航栈；双栏两窗格目录可不同（历史不能挂标签级）。
+    // 槽位永远是 0/1，方向只决定怎么摆 —— 切方向不丢路径/历史/选中/视图档位。
     struct Pane {
         std::unique_ptr<ShellView> view;  // 第二窗格按需创建，关闭双栏后保留以保住状态
+        // 自绘文件列表：shell 视图的子窗口，只做可见层；为 nullptr 表示本窗格未开启。
+        std::unique_ptr<CustomFileListView> customView;
         nav::History nav;
         unsigned items = 0;
         std::wstring display;
@@ -98,9 +98,9 @@ private:
     // 命令注册按域分片（app_commands*.cpp），RegisterCommands 只做调度。
     void RegisterTabCommands();
     void RegisterGoCommands();   // go.*/nav.*/path.*（app_commands_go.cpp）
-    void RegisterFileCommands();
+    void RegisterFileCommands(); void RegisterViewCommands();  // 视图族命令单独成文件（app_commands_view.cpp）。
     // 文件视图的双栏：开关 / 切换活动窗格 / 比例。作用域是窗格，不是标签。
-    void RegisterViewPaneCommands();
+    void RegisterViewPaneCommands(); void CreateChrome();  // 子窗口装配见 app_create.cpp。
     // 长任务域（工作线程 + 进度 + 取消）：体积统计 / 摘要 / 查重 / 比较。
     // 与 RegisterFileCommands 分开是因为它们有**独立的并发约定**，
     // 而那个约定只该有一份（见 app_commands_scan.cpp 文件头）。
@@ -141,6 +141,7 @@ private:
     void Layout(bool force = false);
     // dpiOverride > 0 时用它（WM_DPICHANGED 的 wParam 才是权威值）
     void ApplyTheme(int dpiOverride = 0);
+    void RebuildOneDeferredThemePane();  // 押后补重建：一次一个窗格（见 app_custom_file_list.cpp）
     // 用户主目录。做成成员是为了让分片文件里的 HomePath() 不用再共享一个匿名命名空间。
     static std::wstring HomePath();
     // 状态栏取数的节流定时器 id（OnCreate 起、WndProc 收、OnDestroy 停）。
@@ -150,10 +151,6 @@ private:
     // 会话自动快照：标签增删/移动/切换/导航后 2s 落盘一次（去抖）。
     // 正常退出仍会立即保存；这个定时器只为"崩溃/断电"兜底。
     static constexpr UINT_PTR kSessionTimer = 3;
-    // 文件视图自动刷新（M7）：shell 变更连发时合并成一次 RefreshActive。
-    // 300ms 去抖，避免批量文件操作把视图刷几十次、也避免和用户自己的导航打架。
-    static constexpr UINT_PTR kViewRefreshTimer = 4;
-    void ScheduleViewAutoRefresh();
     // 根集发现完成后换成完整清单（见 nav_pane_root.h 的 Prefetch*）。
     // 发现要 461 ms（15 次绑定第三方网盘扩展 + Home 枚举），同步跑会卡住首帧，
     // 所以先挂内置三项出图、发现走工作线程，算完 PostMessage 回这里。
@@ -189,17 +186,19 @@ private:
     // 按需创建某个窗格的 Shell 视图；已创建时幂等。第二窗格首次打开双栏时才真正建。
     bool EnsurePaneView(Tab* tab, int paneIndex);
     void WirePaneCallbacks(Tab* tab, int paneIndex, ShellView* view);
+    void SetupCustomFileView(Tab* tab, int paneIndex, ShellView* view, const std::wstring& initialPath = {});
+    bool HandleCustomWheel(UINT msg, WPARAM wParam, LPARAM lParam);   // 见 App::Run
+    // 活动窗格的自绘列表重枚举（隐藏口径/扩展名开关/F5 刷新后都要走它 —— 这些命令
+    // 改的是 shell 侧状态或 SHELLSTATE，目录监听看不见，不主动拉就两轨分叉）。
+    // 实现在 app_custom_file_list.cpp（与其它自绘列表接线同文件）。
+    void RefreshActiveCustomList();
     // 路径是否值得开一个标签：命名空间/shell: 一律允许；文件系统路径要求存在。
-    //
-    // 为什么需要预检：ShellView::Create 对不存在的目录也可能成功（导航失败是
-    // 异步回报），于是 tab.new 会先报 ok=true、再留下一个空标签。命令侧
-    // 宁可不建，也不要制造"开成功了但其实没打开"的假成功。
+    // 为什么需要预检：ShellView::Create 对不存在的目录也可能成功（导航失败是异步
+    // 回报），于是 tab.new 会先报 ok=true、再留下一个空标签。命令侧宁可不建，
+    // 也不要制造"开成功了但其实没打开"的假成功。
     static bool PathOpenable(const std::wstring& path);
-    // 重开关闭历史里的第 index 条（0 = 最近关闭）。
-    //
-    // 先建成功再弹栈：老实现先 PopClosed 再 NewTab，路径已不存在时
-    // NewTab 返回 0，关闭记录却已被弹掉 —— 条目永久丢失。返回值是
-    // "真的重开了"，失败由 handler 用 NoteFailure 给出具体路径。
+    // 重开关闭历史第 index 条：先建成功再弹栈，否则路径不存在时条目永久丢失。
+    // 返回值是"真的重开了"，失败由 handler 给出具体路径。
     bool ReopenClosed(int index = 0);
     // 关闭标签。返回是否**真的关掉了**：
     //   false = 标签不存在，或已锁定（只响一声提示）
@@ -267,6 +266,8 @@ private:
     void SyncTabIdentity(Tab* tab);
     // 全局导航窗格的显隐/宽度落地：整个窗口只有一棵，固定在内容区最左，与方向无关。
     void ApplyNavPane();
+    // 自绘文件列表开关：立即在所有已建窗格切换可见实现（底层 shell 视图保持同步）。
+    void ApplyCustomFileList();
     void ApplyPaneChrome();
     // 从活动 ShellView 现读视图档位；读不到才退回 viewMode_。
     int ActiveViewModeIndex();
@@ -401,12 +402,12 @@ private:
     // 的三条路径（启动 / 面板 / AI）必须落在同一处 —— 三处各写一遍的话，
     // 面板改了 AI 改不了（或反过来），而表现只是"有时生效"。
     void ApplyHistoryLimits();
-    // 把配置里的四条栏高推给 Theme。建窗前调一次、config.set 后调一次：
-    // Theme 只保存实例值，不直接读全局 Config，保持它作为渲染对象的独立性。
+    // 把配置里的四条栏高推给 Theme。建窗前调一次、config.set 后调一次（Theme 只存实例值，不读全局 Config）。
     void ApplyBarHeights();
-    // “选择详细信息”：反复弹出列勾选菜单，每次选择都走 view.columns.set 命令，
-    // 直到用户按 Esc 或选“完成”。不自己模拟输入，只展示菜单并接命令。
-    void ShowColumnMenu(POINT at);
+    // “选择详细信息”：反复弹出列勾选菜单，每次选择都走 view.columns.set 命令，直到 Esc 或“完成”。
+    bool ShowColumnMenu(POINT at);   // false = 当前不是 shell 列（自绘列表/无视图）
+    // 自绘层盖住 shell 视图时，shell 的列接口全是“假成功”；返回 true = 已拒绝并 NoteFailure。
+    bool RejectIfShellColumnsCovered();
 
     // 图标大小档位菜单（Ctrl+滚轮之外的离散入口）：每项是 view.zoom.set。
     void ShowZoomMenu(POINT at);
@@ -445,13 +446,9 @@ private:
     // 「选中 → 转移 → 撤销记录 → 刷新」的唯一链路（上面两者汇合于此）。
     bool TransferSelTo(const std::vector<std::wstring>& targets, const std::wstring& to,
                        bool move);
-    // 对侧即目标（fs.copy.pane / fs.move.pane）：源=活动窗格选中项，目标=另一窗格
-    // 当前目录。单栏时先开双栏（与 fs.open.pane 同语义）。
+    // 对侧即目标（fs.copy.pane / fs.move.pane）：源=活动窗格选中项，目标=另一窗格当前目录；单栏时先开双栏。
     bool TransferToOtherPane(bool move);
     static int ViewModeCount();  // 与视图分组表一致（避免各处写 _countof）
-    // 把 (FOLDERVIEWMODE, 图标尺寸) 反查回 0..7 的预留下标。无匹配返回 -1。
-    // 导航栏视图菜单给的是这两个值，而命令系统要的是下标。
-    static int ViewModeIndexFor(int fvm, int iconPx);
     // 复制文本到剪贴板。返回是否真的写入了（被占用时报 false，不假装成功）。
     bool CopyText(const std::wstring& text);
     // 书签保存的统一善后：成功什么都不做；被"外部已改"拦下时告诉用户另存到了哪。
@@ -462,7 +459,7 @@ private:
     void ShowPathProperties(const std::wstring& path);
     std::vector<std::wstring> SelectedOrFolder();
     void OpenPathInNewWindow(const std::wstring& path);
-    void ApplyViewMode(int index);
+    bool ApplyViewMode(int index);
     // 把视图里**真实**的图标像素回灌给滑块（读回而不是自己记一份 —— 见实现处注释）。
     void SyncZoomSlider();
     void SyncUndoChip();             // 状态栏「可撤销 N 步」chip（空栈时消失）
@@ -485,6 +482,7 @@ private:
     HWND viewTopCover_ = nullptr;    // 内容区上沿 1px 覆盖带（压住 Shell 原生边框）
     HWND viewBottomCover_ = nullptr; // 内容区下沿 1px 覆盖带
     Theme theme_;
+    HostBackdrop hostBackdrop_;  // 客户区宿主背景（Mica/Acrylic），失败静默降级
     TabStrip tabStrip_;
     NavBar navBar_;
     BookmarkBar bookmarkBar_;

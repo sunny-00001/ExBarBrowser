@@ -72,6 +72,7 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         tracking_ = false;
         // 鼠标离开标签栏 → 快速关闭模式结束，恢复正常宽度分配。
         CancelRapidClose();
+        CancelHoverPreview(h);
         if (hoverKind_ != kNone) {
             hoverKind_ = kNone;
             hoverIndex_ = -1;
@@ -86,7 +87,11 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
             return TRUE;
         }
         break;
+    case WM_DROPFILES:   // 外部拖放（CF_HDROP 通道）：落点语义见 tab_strip_drop.cpp
+        OnDropFiles(reinterpret_cast<HDROP>(w));
+        return 0;
     case WM_LBUTTONDOWN: {
+        CancelHoverPreview(h);   // 按下即收起预览：它只用于"看"，不参与任何点击流程
         int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l);
         // 上一次双击的尾随 UP 可能落到了窗口外（点空白时没有 capture），
         // 新的一次按下必须先清掉旧标记，否则会把新单击误吞。
@@ -95,9 +100,7 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         ClientToScreen(h, &pt);
         int tab = HitTab(x, y);
         int close = HitClose(x, y);
-        // DOWN/UP/DBLCLK 必须报同一个 target。以前这里漏了 new/overflow：
-        // 点在 + 上 DOWN 报 empty，命中"双击空白 -> 上一级"的规则并被 claim；
-        // UP 报 new_tab 却被 InputRouter 因为 claim 吞掉，于是单击毫无反应。
+        // DOWN/UP/DBLCLK 必须报同一 target，否则 + 的单击被规则 claim 吞掉。
         int target = MouseTargetAt(x, y);
         closeDownIdx_ = -1;  // 每次按下先复位，避免上次残留索引影响本次判定
         if (sink_ && sink_(target, m, MBTN_LEFT, CurrentMods(), pt)) {
@@ -141,8 +144,7 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
                 // 整个程序除标签切换外全部点不动（实测 hwndCapture=TabStrip）。
                 // 标准做法（Chromium/VS Code）也是越过死区才抓捕获。
             }
-            // 焦点与选中对 pinned 同样成立，所以放在"可否拖动"判断之外。
-            // 焦点留在标签栏：作用域为"标签栏"的裸键（Shift+←/→/Home/End）才收得到。
+            // 焦点与选中对 pinned 同样成立；焦点留在标签栏，裸键（Shift+←/→/Home/End）才收得到。
             // App::Activate 只在焦点原本位于视图区时才把焦点搬走。
             SetFocus(h);
             NotifySelect(tab);
@@ -172,6 +174,7 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         CancelDrag(h, false);
         return 0;
     case WM_TIMER:
+        if (w == kHoverPreviewTimer) return ShowHoverPreview(h);
         if (w == kAnimTimer) {
             // 让位动画每帧：时间到就停表收尾，否则持续重绘。
             // 结束判定放在这里而不是绘制里 —— Paint 可能因其它原因不跑
@@ -240,10 +243,8 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         closeDownIdx_ = -1;
-        if (tab >= 0) {
-            NotifySelect(tab);
-            return 0;
-        }
+        // 选中已在 DOWN 完成；pinned 不预备拖拽，UP 再发一次会切两次标签。
+        if (tab >= 0) return 0;
         if (HitNew(x, y)) {
             PostMessageW(parent_, WM_APP_TAB_NEW, 0, 0);
             return 0;
@@ -259,7 +260,7 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT pt{x, y};
         ClientToScreen(h, &pt);
         int tab = HitTab(x, y);
-        if (sink_ && sink_(tab >= 0 ? MT_TAB : MT_EMPTY, m, MBTN_MIDDLE, CurrentMods(), pt))
+        if (sink_ && sink_(MouseTargetAt(x, y), m, MBTN_MIDDLE, CurrentMods(), pt))
             return 0;
         if (tab >= 0 && !items_[static_cast<size_t>(tab)].locked &&
             !items_[static_cast<size_t>(tab)].pinned)
@@ -306,8 +307,9 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT pt{x, y};
         ClientToScreen(h, &pt);
         int tab = HitTab(x, y);
-        if (sink_ && sink_(tab >= 0 ? MT_TAB : MT_EMPTY, m, MBTN_RIGHT, CurrentMods(), pt)) return 0;
+        if (sink_ && sink_(MouseTargetAt(x, y), m, MBTN_RIGHT, CurrentMods(), pt)) return 0;
         if (tab >= 0) ShowTabMenu(tab, pt);
+        else ShowEmptyAreaMenu(pt);   // 空白处也有菜单：新建/切换器/最近关闭
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
@@ -355,7 +357,7 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT screen{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         POINT pt = screen;
         ScreenToClient(h, &pt);
-        int target = HitTab(pt.x, pt.y) >= 0 ? MT_TAB : MT_EMPTY;
+        int target = MouseTargetAt(pt.x, pt.y);
         int delta = GET_WHEEL_DELTA_WPARAM(w);
         if (sink_ && sink_(target, m, delta, CurrentMods(), screen)) return 0;
         if (overflow_) {
@@ -392,6 +394,7 @@ LRESULT TabStrip::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (overflow_ && r.right <= 0) return FALSE;
         info->name = items_[static_cast<size_t>(i)].title;
         info->path = items_[static_cast<size_t>(i)].path;
+        info->id = std::to_wstring(items_[static_cast<size_t>(i)].id);
         info->rect = r;
         info->selected = (i == active_);
         return TRUE;
@@ -443,54 +446,7 @@ void TabStrip::UpdateHover(HWND h, int x, int y) {
         hoverKind_ = kind;
         hoverIndex_ = index;
         InvalidateRect(h, nullptr, FALSE);
+        UpdateHoverPreview(h);
     }
 }
 
-int TabStrip::HitTab(int x, int y) const {
-    POINT pt{x, y};
-    // 裁切线用 tabViewRight_：+ 已移到标签右侧，»/+ 都在它右边，不属于任何标签。
-    const int clipRight = overflow_ ? tabViewRight_ : 32767;
-    // 横坐标落在裁切线右侧时一律不属于任何标签（判据与理由见 TabHitInView）。
-    if (!TabHitInView(x, clipRight)) return -1;
-    for (size_t i = 0; i < tabRects_.size(); ++i) {
-        if (tabRects_[i].right <= 0 || tabRects_[i].left >= clipRight) continue;
-        if (PtInRect(&tabRects_[i], pt)) return static_cast<int>(i);
-    }
-    return -1;
-}
-
-int TabStrip::HitClose(int x, int y) const {
-    POINT pt{x, y};
-    int tab = HitTab(x, y);
-    if (tab < 0 || !CloseVisible(tab)) return -1;
-    return PtInRect(&closeRects_[static_cast<size_t>(tab)], pt) ? tab : -1;
-}
-
-bool TabStrip::CloseVisible(int index) const {
-    if (index < 0 || index >= static_cast<int>(items_.size())) return false;
-    if (items_[static_cast<size_t>(index)].locked) return false;
-    // 固定标签不画关闭钮：误点率最高的一块区域不该放"关掉常用目录"。
-    // 真要关，走右键菜单/命令（显式意图）。
-    if (items_[static_cast<size_t>(index)].pinned) return false;
-    return index == active_ || (hoverKind_ == kTab && hoverIndex_ == index) ||
-           (hoverKind_ == kClose && hoverIndex_ == index);
-}
-
-bool TabStrip::HitNew(int x, int y) const {
-    POINT pt{x, y};
-    return PtInRect(&newRect_, pt) != FALSE;
-}
-
-bool TabStrip::HitOverflow(int x, int y) const {
-    if (!overflow_) return false;
-    POINT pt{x, y};
-    return PtInRect(&ovfRc_, pt) != FALSE;
-}
-
-int TabStrip::MouseTargetAt(int x, int y) const {
-    // 纯函数定优先级，这里只负责把四个命中结果喂进去。
-    // 三处消息共用同一口径，避免"按下报 empty、抬起报 new_tab"导致
-    // InputRouter 的 claim 吞掉默认行为。
-    return TabMouseTarget(HitClose(x, y) >= 0, HitTab(x, y) >= 0, HitNew(x, y),
-                          HitOverflow(x, y));
-}

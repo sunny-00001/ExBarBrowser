@@ -80,6 +80,13 @@ void TrackMods(unsigned vk, bool down) {
     case VK_MENU: case VK_LMENU: case VK_RMENU:
         g_mods = down ? (g_mods | kAlt) : (g_mods & ~kAlt);
         break;
+    case VK_LWIN: case VK_RWIN:
+        // 【为什么必须跟踪 Win】Win+E / Win+R 等是系统级热键，系统在钩子链
+        // 之后才认「完整组合」。以前不认 Win 键：Win 按下被放行（开始菜单
+        // 出来了），随后 E 被当成裸字符吞掉投给弹窗当序列键 —— 系统收不到
+        // 完整的 Win+E，explorer 打不开，E 却进了输入框。
+        g_mods = down ? (g_mods | kWin) : (g_mods & ~kWin);
+        break;
     default:
         break;
     }
@@ -130,10 +137,13 @@ LRESULT CALLBACK LowLevelKeybdProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
     if (!IsCharKey(info->vkCode)) return CallNextHookEx(g_hook, nCode, wParam, lParam);
 
-    // 带 Ctrl/Alt 的组合不拦：输入法不碰它们（IME 只吃裸字符），
+    // 带 Ctrl/Alt/Win 的组合不拦：输入法不碰它们（IME 只吃裸字符），
     // 而拦了会把「Ctrl+C / Alt+F4」这类系统级组合也搅进来。
+    //   · Win 尤其不能拦：Win+E / Win+R 是系统在钩子链**之后**才认的完整组合。
+    //     吞掉字母 = 系统只看到 Win 抬起、看不到字母 —— 开始菜单出来了，
+    //     explorer 却没开，字母还被当成序列键投进弹窗（用户报的焦点抢占）。
     // AltGr（右 Alt + 左 Ctrl）同理 —— 它是「输入字符」不是快捷键，交给 WM_KEYDOWN 路径。
-    if (g_mods & (kCtrl | kAlt)) return CallNextHookEx(g_hook, nCode, wParam, lParam);
+    if (g_mods & (kCtrl | kAlt | kWin)) return CallNextHookEx(g_hook, nCode, wParam, lParam);
 
     const unsigned vk = info->vkCode;
     if (vk >= kMaxTrackedVk) return CallNextHookEx(g_hook, nCode, wParam, lParam);

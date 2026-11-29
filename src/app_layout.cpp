@@ -86,6 +86,11 @@ void App::Layout(bool force) {
     if (!force && widgetsReady && key == lastLayout_) return;
     if (widgetsReady) lastLayout_ = key;
 
+    // 【材质】全客户区框延伸：第三个参数只在深色主题下为真（浅色没有材质：
+    // 框延伸会把深色文字洗没，自绘近似已整条删除）。尺寸由 GetClientRect
+    // 实时取得，栏高/DPI 变化不再需要重算条带几何。
+    ApplyBackdrop(hwnd_, CurrentBackdropKind(), theme_.dark);
+
     int y = 0;
     if (showTabBar) {
         MoveWindow(tabStrip_.hwnd(), 0, y, rc.right, tabH, TRUE);
@@ -276,11 +281,11 @@ void App::Layout(bool force) {
         // 主视图被改两次尺寸：先撑满整个窗格区，再缩回一半（上下堆叠时是缩回上半）。
         // 中间那一帧用户看到内容整块重排（"切换到第二窗格时闪烁"的成因之一）。
         // 现在先算好最终矩形（上面已算好），再一次性落地。
-        if (pane0 && pane0->view) {
-            pane0->view->Resize(dual ? RECT{geo.pane0.left, geo.pane0.top, geo.pane0.right,
-                                            geo.pane0.bottom}
-                                     : inner);
-        }
+        const RECT r0 = dual ? RECT{geo.pane0.left, geo.pane0.top, geo.pane0.right,
+                                   geo.pane0.bottom}
+                             : inner;
+        if (pane0 && pane0->view) pane0->view->Resize(r0);
+        if (pane0 && pane0->customView) pane0->customView->Resize(r0);
         if (!dual) {
             // 【单栏要把第二窗格收成零矩形】只 SetVisible(false) 不够：窗口还占着
             // 双栏时的那半区，而它是 WS_CHILD | WS_CLIPCHILDREN 的宿主 —— 隐藏窗口
@@ -288,12 +293,16 @@ void App::Layout(bool force) {
             // 表现就是"单栏时右侧还有一块占位"。收成 0x0 才是真的不占地方。
             // 视图对象本身不销毁（路径/历史/滚动位置要留住，切回双栏即刻恢复）。
             if (pane1 && pane1->view) pane1->view->Resize(RECT{0, 0, 0, 0});
+            if (pane1 && pane1->customView) pane1->customView->Resize(RECT{0, 0, 0, 0});
             continue;
         }
         if (pane1 && pane1->view) {
             pane1->view->Resize(RECT{geo.pane1.left, geo.pane1.top, geo.pane1.right,
                                      geo.pane1.bottom});
         }
+        if (pane1 && pane1->customView)
+            pane1->customView->Resize(RECT{geo.pane1.left, geo.pane1.top, geo.pane1.right,
+                                           geo.pane1.bottom});
     }
 
     // ---- 内容区上下边缘：只留一条线 ----
@@ -343,6 +352,19 @@ void App::ApplyTheme(int dpiOverride) {
     ApplyProcessDarkMode(theme_.dark);
     theme_.ApplyToViewArea(viewArea_);
     ApplyDarkTitleBar(hwnd_, theme_.dark);
+    // 【浅色主题不做框延伸】延伸区的合成公式对**所有**客户区内容一视同仁：
+    //   result = min(255, 材质 + 内容)（逐通道，见 common.h 的 ApplyBackdrop）。
+    // 浅色材质的亮度接近满值 ⇒ 深色文字与浅色栏底**一起**被拉向材质色，
+    // 表现为"栏位只剩图标、字全没了"（自绘列表的列标题同消失）。
+    // 所以"浅色主题画不透明底"这个办法挡不住 —— 底色本身也会被洗；
+    // 唯一正确的是浅色主题不延伸框，让栏位保持普通不透明客户区。
+    // 深色主题才有"内容比材质更亮才看得见"的前提，材质照旧透出。
+    ApplyBackdrop(hwnd_, CurrentBackdropKind(), theme_.dark);
+    // 客户区材质跟着档位重挂；off / 高对比度时卸载，避免透明栏露出黑洞。
+    if (BackdropVisible())
+        hostBackdrop_.Attach(hwnd_, CurrentBackdropKind());
+    else
+        hostBackdrop_.Detach();
     tabStrip_.ReloadTheme();
     navBar_.ReloadTheme();
     bookmarkBar_.ReloadTheme();
@@ -360,11 +382,71 @@ void App::ApplyTheme(int dpiOverride) {
     aiEdge_.ReloadTheme();
     aiPanel_.SyncTheme();
     aiPeek_.SyncTheme();
+    // EBC 此刻是否根本看不见 —— 两种情形都算：
+    //   ① 自绘文件列表正盖在上面（用户看到的每一个像素都是我们画的）；
+    //   ② 整个容器是隐藏的（非活动标签的窗格）。
+    // 判据放在这里而不是 ShellView 里：它同时要看 Pane::customView 与容器可见性，
+    // 这两样只有 App 知道（ShellView 不该知道"上面可能盖着一层自绘列表"）。
+    auto ebcHidden = [](const Pane& p) {
+        if (!p.view) return false;
+        HWND c = p.view->hwnd();
+        if (c && !IsWindowVisible(c)) return true;
+        // 自绘层：开关开着 + 窗口真的在显示 ⇒ 它盖住了 shell 视图。
+        // （contentOk_ 为假时窗口本身就是隐藏的，所以只看可见性即可。）
+        if (!p.customView || !p.customView->visible()) return false;
+        HWND cv = p.customView->hwnd();
+        return cv && IsWindowVisible(cv) != FALSE;
+    };
+    // 有窗格的浏览器被押后重建（见下面 continue 分支）：本帧结束时投一条消息，
+    // 由 RebuildOneDeferredThemePane() 逐窗格补。
+    bool rebuildDeferred = false;
     for (auto& kv : tabs_) {
-        for (const auto& pane : kv.second->panes)
-            if (pane && pane->view) pane->view->ApplyTheme();
+        for (int i = 0; i < 2; ++i) {
+            Pane* pane = PaneAt(kv.second.get(), i);
+            if (!pane) continue;
+            // 【看不见的 EBC 不在这一帧里重建】换肤的可见部分只有我们的自绘层；
+            // 重建 EBC 是 0.9~1.4s/窗格的同步活，塞进这一帧就会把绘制队列卡成
+            // "栏位先变、文件区一块一块变"。自绘层重画一次就够（它绘制时读的
+            // 是同一份 Theme，自然取到新配色）。
+            //
+            // 【押后只对"深浅色变了"成立】只换材质时 darkChanged=false，
+            // ShellView::ApplyTheme 走的是便宜分支（SetWindowTheme + 重画，
+            // 不碰浏览器），照常调就行。把它一起跳过会让容器的窗口主题与
+            // themeDarkApplied_ 记账落后一档 —— 那正是"材质换了、文件区边框
+            // 还是上一档"这类半截效果的来源。
+            if (darkChanged && ebcHidden(*pane)) {
+                if (pane->customView) pane->customView->ReloadTheme();
+                // 深浅色变了 ⇒ SuspendForThemeSwitch 已拆掉它的浏览器，
+                // 重建押到消息循环里（顺序：先把可见层换完，再补重建）。
+                rebuildDeferred = true;
+                continue;
+            }
+            if (pane->view) pane->view->ApplyTheme();
+            // 【切主题后自绘列表只需重刷，但"窗口还活不活"必须查】
+            //
+            // 容器对换时自绘层会被搬到新容器上（SetOverlayReorderFn），HWND 不消失，
+            // 正常路径下这里只是重画一次。但搬移是"尽力而为"（注入方找不到窗格、
+            // 或窗口已死就跳过）：一旦没搬成，旧容器销毁时它已跟着死了 —— 此时
+            // ReloadTheme 只是对一个死 HWND 发 Invalidate（静默无效），表现是
+            // "设置里开关还开着、界面却退回 shell 视图"，而且不会自愈。
+            // 所以先看窗口还活不活：活着就重刷，死了就把对象丢掉，用新容器重建。
+            // 重建走的还是 SetupCustomFileView 那条路（父子关系、回调、路径轮询
+            // 都在那里），不新增第二条接线。
+            if (pane->customView) {
+                HWND cw = pane->customView->hwnd();
+                if (cw && IsWindow(cw)) {
+                    pane->customView->ReloadTheme();
+                } else {
+                    pane->customView.reset();
+                }
+            }
+            if (!pane->customView && pane->view && Config::Get().s().customFileList)
+                SetupCustomFileView(kv.second.get(), i, pane->view.get(), pane->view->path());
+        }
     }
     InvalidateRect(hwnd_, nullptr, TRUE);
     Layout();
-    LogDbg(L"[theme] ApplyTheme %llums changed=%d", GetTickCount64() - t0, darkChanged ? 1 : 0);
+    if (rebuildDeferred) PostMessage(hwnd_, WM_APP_THEME_REBUILD, 0, 0);
+    LogDbg(L"[theme] ApplyTheme %llums changed=%d deferred=%d", GetTickCount64() - t0,
+           darkChanged ? 1 : 0, rebuildDeferred ? 1 : 0);
 }

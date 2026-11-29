@@ -184,7 +184,13 @@ bool ForwardToExisting(const std::wstring& path, const std::wstring& selectTarge
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     EnableDpiAwareness();
 
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_TREEVIEW_CLASSES | ICC_STANDARD_CLASSES};
+    // ICC_TAB_CLASSES 登记 tooltip 类（TooltipHost 是全进程唯一实现）。
+    // 【别把 tooltip 不显示的锅全推给这里】实测未登记时 CreateWindowExW 仍能
+    // 造出 tooltip；真正的根因是 TTTOOLINFOW.cbSize 填了 72（V3），
+    // TTM_ADDTOOLW 静默失败，见 tooltip_host.cpp 文件头。这里保留登记，
+    // 是为了不依赖 comctl32 版本对"隐式注册"的宽容。
+    INITCOMMONCONTROLSEX icc{sizeof(icc),
+                             ICC_TREEVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES};
     InitCommonControlsEx(&icc);
 
     // 必须是 OLE 初始化（内部就是 CoInitializeEx(STA) + 剪贴板/拖放的消息过滤）：
@@ -229,7 +235,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     // 【必须在任何窗口创建之前，且必须在 Config 选定 profile 之后】
     // 进程级深浅色按用户档位（system/dark/light），不是裸 SystemIsDark()：
     // 强制深色启动时若仍按系统浅色放行，IExplorerBrowser 一出生就是浅色。
-    // ThemePrefersDark() 会读刚选定的 profile，所以顺序不能换回来。
+    //
+    // 【必须先 Load()，否则读到的不是用户的档位】Config::s() 只是返回 s_，
+    // 不做惰性加载 —— 不在这里 Load，themeMode 还是出厂默认 "system"，
+    // 于是浅色启动被系统深色带走，进程压成 ForceDark。后果是"半深半浅"：
+    // 导航树（我们自己上色）是浅色，而文件列表（IExplorerBrowser + DirectUI
+    // 的列标题、滚动条都按进程模式绘制）整片是深色。Load() 有 loaded_ 守卫、
+    // 幂等，App::Run 里那次调用会直接返回。
+    Config::Get().Load();
     ApplyProcessDarkMode(ThemePrefersDark());
 
     // 强制开启 AI 通道的启动开关（--ai / EXBARBROWSER_AI）：只置进程内标志，

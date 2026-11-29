@@ -275,7 +275,10 @@ def run(zip_path: Path) -> int:
         try:
             settings = load_json("settings.json")
             defaults_ok = (settings.get("aiAllowDanger") is False
-                           and settings.get("viewMode") == 3
+                           and settings.get("viewMode") == 5
+                           and settings.get("viewSysFolderMode") == 6
+                           and settings.get("viewReapplyOnNav") is True
+                           and settings.get("viewPrefsMigrated") is False
                            and settings.get("statusBarHeight") == 24
                            and settings.get("navPaneIndent") == 30
                            and settings.get("confirmCloseTabs") is True

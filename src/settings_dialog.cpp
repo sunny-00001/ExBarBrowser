@@ -20,6 +20,7 @@
 #include "platform_win.h"
 #include "str.h"
 #include "ui_draw.h"
+#include "centered_edit.h"
 
 
 // ---------------------------------------------------------------- 生命周期
@@ -52,23 +53,22 @@ bool SettingsDialog::Create(HWND owner, const Theme& theme) {
 
     ApplyDarkTitleBar(hwnd_, theme.dark);
     AllowDarkForWindow(hwnd_, theme.dark);
+    ApplyBackdrop(hwnd_, CurrentBackdropKind(), theme.dark);  // 深色全客户区延伸；低版本静默降级
 
     // 搜索框：真的 EDIT 控件（不是自绘的假输入框）——
-    // 真控件才有输入法、撤销、Ctrl+A、全选复制。
-    searchEdit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                  0, 0, 10, 10, hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    // 真控件才有输入法、撤销、Ctrl+A、全选复制。与导航栏地址框/搜索框共用
+    // 同一组件（ES_MULTILINE + EM_SETRECT 垂直居中），Enter/Esc/Tab 由 SearchSub 拦。
+    searchEdit_ = ui::edit::Create(hwnd_, theme);
     if (searchEdit_) {
-        SendMessageW(searchEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(theme.font), TRUE);
-        // 占位文字（规则见 settings_dialog.h 的 kSearchPlaceholder）。
         SetWindowTextW(searchEdit_, kSearchPlaceholder);
+        // 组件刻意不设 WS_VISIBLE（地址框是编辑态才露），这里显式显示搜索框。
+        ShowWindow(searchEdit_, SW_SHOW);
         SetWindowSubclass(searchEdit_, SearchSub, 1, 0);
     }
 
-    // 数字项的行内编辑框：平时隐藏，开始编辑时才露出来。
-    valueEdit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_RIGHT, 0, 0, 10,
-                                 10, hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    // 数字项的行内编辑框：平时隐藏，开始编辑时才露出来（同一组件，右对齐）。
+    valueEdit_ = ui::edit::Create(hwnd_, theme, ES_RIGHT);
     if (valueEdit_) {
-        SendMessageW(valueEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(theme.font), TRUE);
         SetWindowSubclass(valueEdit_, ValueSub, 1, 0);
     }
 
@@ -101,8 +101,9 @@ void SettingsDialog::ReloadTheme() {
     if (!hwnd_ || !theme_) return;
     ApplyDarkTitleBar(hwnd_, theme_->dark);
     AllowDarkForWindow(hwnd_, theme_->dark);
-    for (HWND c : {searchEdit_, valueEdit_})
-        if (c) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(theme_->font), TRUE);
+    ApplyBackdrop(hwnd_, CurrentBackdropKind(), theme_->dark);
+    ui::edit::SetFont(searchEdit_, theme_->font);
+    ui::edit::SetFont(valueEdit_, theme_->font);
     Layout();
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
@@ -140,20 +141,15 @@ LRESULT SettingsDialog::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         // 输入框的底与框一致；占位文字用浅色 —— 一眼看出"这不是内容"。
         // 不处理 WM_CTLCOLOREDIT 的话，控件用系统默认的白底，
         // 浅色主题下那块白会从灰底搜索框里凸出来。
+        // 底色/画刷复用 win::ApplyCtlBackground，两个 EDIT 只有文字色不同。
         if (!theme_) break;
-        HDC dc = reinterpret_cast<HDC>(w);
         HWND ctl = reinterpret_cast<HWND>(l);
-        if (ctl == searchEdit_) {
-            SetBkColor(dc, theme_->barAlt);
-            SetTextColor(dc, SearchShowsPlaceholder() ? theme_->sub : theme_->text);
-            return theme_->brBarAlt ? reinterpret_cast<LRESULT>(theme_->brBarAlt) : 0;
-        }
-        if (ctl == valueEdit_) {
-            SetBkColor(dc, theme_->editBg);
-            SetTextColor(dc, theme_->text);
-            return theme_->brEdit ? reinterpret_cast<LRESULT>(theme_->brEdit) : 0;
-        }
-        break;
+        const bool search = (ctl == searchEdit_);
+        if (!search && ctl != valueEdit_) break;
+        HDC dc = reinterpret_cast<HDC>(w);
+        SetTextColor(dc, (search && SearchShowsPlaceholder()) ? theme_->sub : theme_->text);
+        return reinterpret_cast<LRESULT>(
+            win::ApplyCtlBackground(dc, *theme_, win::CtlBacking::kField));
     }
     case WM_PAINT:
         Paint(h);

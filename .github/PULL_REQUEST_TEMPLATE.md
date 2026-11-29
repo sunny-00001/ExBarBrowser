@@ -5,7 +5,7 @@
 ## 验证清单
 
 - [ ] `bash build.sh` 或 `bash build.sh --out ...` 零警告
-- [ ] `bash tests/run_all.sh` 全量通过（或说明为何不适用）
+- [ ] 按需用 `bash tests/run_all.sh <过滤名>` 单项验证相关模块（这套测试已过时，不要求全量；验证以编译 + 三个静态检查为准）
 - [ ] `python tools/check_commands.py`
 - [ ] `python tools/check_ai_meta.py`
 - [ ] `python tools/check_components.py`

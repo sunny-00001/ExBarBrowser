@@ -104,7 +104,7 @@ Setter IntArraySet(std::vector<int>* field, const wchar_t* key, int lo, int hi);
 json::Value StrArrayValue(const std::vector<std::wstring>& v);
 json::Value IntArrayValue(const std::vector<int>& v);
 json::Value TabMetaValue(const std::vector<TabMeta>& v);
-json::Value HotkeyValue(const std::vector<std::pair<std::wstring, std::wstring>>& v);
+json::Value HotkeyValue();
 // 每标签导航历史（sessionHistory / sessionPane2History）：导出成
 // [{paths:[...], idx:N}] 的形状，与 settings.json 里的写法完全一致 ——
 // 两处形状不同就得有个"翻译层"，而翻译层是"读到的和存的不一样"的常见来源。

@@ -12,8 +12,11 @@
 
 #include "log.h"
 #include "platform_win.h"
+#include "shell_chrome.h"
 #include "shell_input.h"
+#include "shell_scrollbar.h"
 #include "shell_view_helpers.h"
+#include "ui_draw.h"
 
 void ShellView::DestroyBrowser() {
     if (container_) {
@@ -23,7 +26,14 @@ void ShellView::DestroyBrowser() {
         KillTimer(container_, kPreviewReapplyTimer);
         KillTimer(container_, kSearchViewTimer);
         KillTimer(container_, kThemeRestoreTimer);
+        KillTimer(container_, kScrollbarPaintTimer);
         shellinput::Uninstall(container_);
+        // 覆盖窗口挂在容器上，会随容器一起销毁；这里先把轮询定时器和原生条的
+        // 隐藏状态收干净，避免换肤重建后"新容器里那条滚动条还是不显示"。
+        shellscroll::Detach(container_);
+        // 列标题覆盖窗同样：它持有 IShellView 的引用，必须在这里释放 ——
+        // 下一行就是 browser_->Destroy()，之后再 Release 视图就是野指针。
+        shellchrome::Detach(container_);
     }
     if (queuedPidl_) {
         CoTaskMemFree(queuedPidl_);
@@ -98,6 +108,10 @@ void ShellView::FinishThemeSwitch() {
     // 实测保留旧容器并不会更快（1.3~1.4s vs 0.9~1.0s）：旧 DirectUI 状态
     // 会让新 EBC 做更多清理。连容器一起重建仍是最快且最稳的路径。
     RebuildBrowserForTheme(true);
+    // 浏览器建起来了才算"深浅色已跟上"。押后重建的路径不经过 ApplyTheme
+    //（那一笔由它记），这里必须补记 —— 否则下一次 ApplyTheme 会误判
+    // "深浅色变了"，白白再重建一遍。建失败时不记，留给下一次重试。
+    if (browser_) themeDarkApplied_ = theme_.dark ? 1 : 0;
     // 主题重建才需要全子树擦除重绘；普通导航由 OnViewCreated 的轻量失效即可。
     if (container_)
         RedrawWindow(container_, nullptr, nullptr,
@@ -196,14 +210,22 @@ bool ShellView::RebuildBrowserForTheme(bool recreateContainer) {
 
     if (!suspended) DestroyBrowser();
     if (doRecreate && container_) {
-        DestroyWindow(container_);
-        container_ = nullptr;
+        // 【先建新的，把自绘层搬过去，最后才拆旧的】旧顺序是"拆旧 → 建新"，
+        // 而自绘文件列表是旧容器的子窗口，会跟着一起销毁 —— 重建后再
+        // SetupCustomFileView 就得重新枚举整个目录，用户看到换肤后文件区空白
+        // 一拍再填回来（"一块一块"的一部分）。新容器与旧容器几何/样式/Z 序完全
+        // 一致，自绘层搬过去后位置不动，HWND 全程存活（滚动/选中/枚举结果都留住）。
+        HWND oldContainer = container_;
         container_ = CreateWindowExW(exStyle, kTabViewClass, L"", static_cast<DWORD>(style),
                                      containerRect.left, containerRect.top,
                                      containerRect.right - containerRect.left,
                                      containerRect.bottom - containerRect.top,
                                      parent, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!container_) {
+            // 新容器没建起来：旧容器还活着（没拆过），照旧走失败通道，由 fail()
+            // 的"最小容器兜底"接管 —— 不把视图留成一块空白。
+            DestroyWindow(oldContainer);
+            container_ = nullptr;
             fail(L"CreateWindowEx");
             return false;
         }
@@ -215,12 +237,24 @@ bool ShellView::RebuildBrowserForTheme(bool recreateContainer) {
         if (visible) ShowWindow(container_, SW_SHOWNA);
         SetWindowPos(container_, insertAfter ? insertAfter : HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        if (focusInside) SetFocus(container_);
+        // 自绘层（若在）搬到新容器并压到最上，之后才拆旧容器。
+        if (overlayReorderFn_) overlayReorderFn_(container_);
+        DestroyWindow(oldContainer);
+        // 焦点：自绘层原本持焦时 SetParent 之后焦点仍跟着它（见注入方的实现），
+        // 此时再把焦点抢回容器就等于"换肤后键盘失效"。
+        if (focusInside) {
+            HWND f = GetFocus();
+            if (!(f && IsWindow(f) && (f == container_ || IsChild(container_, f))))
+                SetFocus(container_);
+        }
     }
     if (!InitBrowser()) {
         fail(L"InitBrowser");
         return false;
     }
+    // InitBrowser 会把 ExplorerBrowserControl 建到容器子窗口的最顶层 ——
+    // 自绘层必须再压回去，否则换肤后"列表被 shell 视图盖住"。
+    if (overlayReorderFn_ && container_) overlayReorderFn_(container_);
     if (!AdviseBrowser()) {
         fail(L"AdviseBrowser");
         return false;
@@ -316,6 +350,14 @@ void ShellView::ApplyTheme() {
     // 否则选中高亮会被破坏（见 ApplyShellTheme 的实测数据）。
     EnumChildWindows(container_, ThemeScrollbarOnly, reinterpret_cast<LPARAM>(&dark));
     ApplyShellTheme(container_, dark);
+    // 换肤后 ScrollBar 可能被 DirectUI 重建（子类随 WM_NCDESTROY 一起摘掉了），
+    // 这里补挂一次并按新 Theme 重画。
+    shellscroll::Install(container_, nullptr, &theme_);
+    shellscroll::Repaint(container_);
+    // 列标题覆盖窗：同样要按新 Theme 重装一次（浅色下 Install 会自己 StandDown，
+    // 把像素让回原生表头）。Repaint 只重画不改几何，主题令牌换了必须重画。
+    shellchrome::Install(container_, nullptr, nullptr, &theme_);
+    shellchrome::Repaint(container_);
     RedrawWindow(container_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
     // 【进程级深浅色只对新建的 EBC 生效】实测：切完主题后给两个 EBC 补发
     // WM_THEMECHANGED、重刷 SetWindowTheme、Refresh 都没有让文件区换色；重启
@@ -335,7 +377,10 @@ void ShellView::ApplyTheme() {
 }
 
 void ShellView::EraseBackground(HDC dc, const RECT& rc) {
-    FillRect(dc, &rc, theme_.brBg ? theme_.brBg : reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
+    // 【统一材质判据】深色+材质刷黑透真 DWM 材质；浅色+材质画自绘材质位图；
+    // off / 高对比度保持实色 bg。原生 Shell 视图自己画不透明背景 —— 这里
+    // 决定的只是容器留白与边缘（cover 带在上层盖住 Shell 的 0x646464 边框）。
+    ui::FillRectColor(dc, rc, SurfaceBackgroundFill(theme_, theme_.bg));
 }
 
 void ShellView::OnViewCreated(IShellView* view) {
@@ -353,6 +398,16 @@ void ShellView::OnViewCreated(IShellView* view) {
         // 此时鼠标规则会整体静默失效，只在日志里留下一句明确原因。
         if (!shellinput::Install(h, container_, path_, mouseSink_))
             LogDbg(L"[nav] 鼠标规则安装失败：视图层级与预期不符（版本变化？）");
+        // 竖直滚动条是 DirectUI 自己建的独立 ScrollBar 控件窗口，uxtheme 会给它
+        // 刷实色 #171717 —— 与相邻栏位的纯黑底（材质下透材质）形成一条死黑竖带。
+        // 挂自绘子类把槽改成纯黑。这一刻它可能还没建出来（内容还在加载），
+        // ScheduleScrollbarPaint 负责补挂几拍。
+        shellscroll::Install(container_, h, &theme_);
+        // 列标题：没有 HWND 可藏，只能盖一层 STATIC 自己画（机制见 shell_header.h）。
+        // 这一刻 DirectUI 可能还没建出来、列信息也可能还没就绪，Install 会自己
+        // StandDown；补挂由 OnScrollbarPaintTimer 一起做（120ms x 12）。
+        shellchrome::Install(container_, h, view, &theme_);
+        ScheduleScrollbarPaint();
     }
     // ExplorerBrowserControl 层：这是唯一应该设主题的地方
     ApplyShellTheme(container_, theme_.dark);
@@ -373,65 +428,4 @@ void ShellView::OnViewCreated(IShellView* view) {
     // （焦点在容器或其子窗口内），立即重新激活，避免"选中项变淡灰"。
     HWND focus = GetFocus();
     if (container_ && (focus == container_ || IsChild(container_, focus))) ActivateFocus();
-}
-
-bool ShellView::RestoreThemeState() {
-    if (!browser_ || !container_) return true;
-    auto selectionPending = [this] {
-        return !themeRestorePidls_.empty() || !themeRestoreSelection_.empty();
-    };
-    if (themePendingFvm_ < 0 && !selectionPending()) {
-        KillTimer(container_, kThemeRestoreTimer);
-        return true;
-    }
-
-    // 实测 OnViewCreated 到达时 GetCurrentView 仍可能为空；此时直接回灌选中
-    // 会静默丢弃全部待恢复项。先探一次，没就绪就让定时器下一拍再来。
-    IShellView* probe = CurrentView();
-    const bool viewReady = probe != nullptr;
-    if (probe) probe->Release();
-    if (!viewReady) {
-        LogDbg(L"[theme] restore deferred: current view not ready (try=%d)",
-               themeRestoreTries_ + 1);
-    } else {
-        if (themePendingFvm_ >= 0) {
-            LogDbg(L"[theme] restore view mode fvm=%d icon=%d", themePendingFvm_,
-                   themePendingIcon_);
-            SetViewMode(themePendingFvm_, themePendingIcon_);
-            themePendingFvm_ = -1;
-            themePendingIcon_ = 0;
-        }
-        if (!themeRestorePidls_.empty()) {
-            LogDbg(L"[theme] restore selection pidl=%d",
-                   static_cast<int>(themeRestorePidls_.size()));
-            SelectPidls(themeRestorePidls_);
-            ClearThemeRestorePidls();
-            themeRestoreSelection_.clear();
-        } else if (!themeRestoreSelection_.empty()) {
-            LogDbg(L"[theme] restore selection path=%d",
-                   static_cast<int>(themeRestoreSelection_.size()));
-            SelectPaths(themeRestoreSelection_);
-            themeRestoreSelection_.clear();
-        }
-    }
-
-    const bool done = themePendingFvm_ < 0 && !selectionPending();
-    if (done) {
-        KillTimer(container_, kThemeRestoreTimer);
-        themeRestoreTries_ = 0;
-        return true;
-    }
-    // 60ms × 20 = 1.2s：覆盖一次慢导航，又不会在 shell 卡住时无限重投。
-    if (++themeRestoreTries_ >= 20) {
-        LogDbg(L"[theme] restore abandoned after %d tries (fvm=%d sel=%d)",
-               themeRestoreTries_, themePendingFvm_,
-               static_cast<int>(themeRestorePidls_.size() + themeRestoreSelection_.size()));
-        themeRestoreSelection_.clear();
-        ClearThemeRestorePidls();
-        themePendingFvm_ = -1;
-        themePendingIcon_ = 0;
-        themeRestoreTries_ = 0;
-        KillTimer(container_, kThemeRestoreTimer);
-    }
-    return false;
 }

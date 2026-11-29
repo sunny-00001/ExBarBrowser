@@ -6,6 +6,7 @@
 #include "app.h"
 
 #include "app_commands.h"
+#include "config.h"             // tabNewDefaultPath（新标签默认目录）
 #include "shortcut_clipboard.h"   // CopyText（tab.copy.title）
 
 void App::RegisterTabCommands() {
@@ -13,11 +14,19 @@ void App::RegisterTabCommands() {
     auto regR = cmd_reg::RegisterWithResult;
     // ---------------- 标签 ----------------
     reg(CmdId::TabNew, [this](const Args& args) {
-        // 与"+"按钮（WM_APP_TAB_NEW）同一口径：省略 path 时打开此电脑（不是
-        // 沿用当前目录 —— 那是 tab.clone），人和 AI 说"新建标签"结果一致（R20）。
+        // 与"+"按钮（WM_APP_TAB_NEW）同一口径：省略 path 时用可配置的默认目录
+        // （tabNewDefaultPath，空 = 此电脑），人和 AI 说"新建标签"结果一致（R20）。
         // path 照旧支持：调用方明确给了目录就按目录开（此前 handler 丢弃它）。
-        std::wstring p = args.Str(L"path");
-        const std::wstring target = p.empty() ? std::wstring(nav::kThisPc) : p;
+        std::wstring target = args.Str(L"path");
+        if (target.empty()) {
+            target = Config::Get().s().tabNewDefaultPath;
+            // 配了但不可打开时回落此电脑，不让"新建"变成必然失败。
+            if (target.empty() || !PathOpenable(target)) {
+                if (!target.empty())
+                    LogDbg(L"[tab] 默认目录不可打开，回落此电脑：%s", target.c_str());
+                target = nav::kThisPc;
+            }
+        }
         // 预检路径：不存在的文件系统路径直接拒绝，不制造"标签建了但没打开"的假成功。
         if (!PathOpenable(target)) {
             CommandBus::Get().NoteFailure(L"路径不存在或不可访问：" + target);
@@ -100,6 +109,54 @@ void App::RegisterTabCommands() {
         if (color < 0 || color >= Theme::kTabColorCount) return false;  // 越界如实报错
         SetTabColor(id, color);
         return true;
+    });
+
+    // ---- 标签组：复用 color 作组标识（设组仍走 tab.color）----
+    // 组 = 同色标签。三个动作都基于**目标标签**的组：右键可以落在非活动标签上，
+    // 与 tab.color 的 index 口径一致（省略 = 当前活动标签）。
+    // 【index 必须在每个 handler 体内直接读】静态检查按 reg(...) 的函数体定位
+    // 参数取用，藏在捕获的 helper 里会被判成"声明了参数却丢弃"。
+    auto cycleGroup = [this](int at, int dir) -> bool {
+        if (at < 0 || at >= tabSet_.Count()) return false;
+        const core::TabRef* cur = tabSet_.Find(tabSet_.IdAt(at));
+        if (!cur || cur->color <= 0) return false;
+        const int n = tabSet_.Count();
+        // 从目标标签出发沿方向绕一圈找下一个同色的；组内只有自己时如实失败。
+        for (int step = 1; step < n; ++step) {
+            const int idx = (at + dir * step + n * 2) % n;
+            const core::TabRef* cand = tabSet_.Find(tabSet_.IdAt(idx));
+            if (cand && cand->color == cur->color) {
+                Activate(cand->id);
+                return true;
+            }
+        }
+        return false;
+    };
+    reg(CmdId::TabGroupNext, [this, cycleGroup](const Args& args) {
+        const int at = args.Has(L"index") ? args.Int(L"index", -1) : ActiveIndex();
+        return cycleGroup(at, 1);
+    });
+    reg(CmdId::TabGroupPrev, [this, cycleGroup](const Args& args) {
+        const int at = args.Has(L"index") ? args.Int(L"index", -1) : ActiveIndex();
+        return cycleGroup(at, -1);
+    });
+    reg(CmdId::TabGroupClose, [this](const Args& args) {
+        const int at = args.Has(L"index") ? args.Int(L"index", -1) : ActiveIndex();
+        if (at < 0 || at >= tabSet_.Count()) return false;
+        const core::TabRef* cur = tabSet_.Find(tabSet_.IdAt(at));
+        if (!cur || cur->color <= 0) return false;
+        // 先快照 id 再关：CloseTab 会重排集合，边遍历边关会跳项。
+        std::vector<int> ids;
+        for (const auto& t : tabSet_.items())
+            if (t.color == cur->color && t.id != cur->id && !t.locked && !t.pinned)
+                ids.push_back(t.id);
+        int closed = 0;
+        for (int id : ids) if (CloseTab(id)) ++closed;
+        if (closed) {
+            Activate(cur->id);   // 关的是"其他"，目标标签要回到前台
+            LogDbg(L"[tab] 关闭同组：组色=%d，关掉 %d 个", cur->color, closed);
+        }
+        return closed > 0;
     });
     reg(CmdId::TabCloseDuplicates, [this](const Args& args) {
         const int idx = args.Has(L"index") ? args.Int(L"index", -1) : ActiveIndex();

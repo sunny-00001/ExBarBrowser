@@ -42,15 +42,12 @@ bool ActingWithoutArgs(const CommandDef& def, const std::wstring& inlineArg) {
     return HasRequiredArgs(def);
 }
 
-std::wstring ResolveKey(const std::wstring& setting, const std::wstring& keyInTable,
-                        const Overrides& overrides) {
-    for (const auto& kv : overrides)
-        if (kv.first == setting) return kv.second;   // 覆盖优先（含"-"哨兵）
-    if (!keyInTable.empty()) return keyInTable;
-    return SystemKeyFor(setting);   // 表里没写 = 用系统原生键
+std::wstring ResolveKey(const std::wstring& setting, const std::wstring& keyInTable) {
+    if (!keyInTable.empty()) return keyInTable;   // 含"-"哨兵：原样交出，由调用方识别
+    return SystemKeyFor(setting);                 // 表里没写 = 用系统原生键
 }
 
-std::vector<Binding> Effective(const Keymap& km, const Overrides& overrides) {
+std::vector<Binding> Effective(const Keymap& km) {
     std::vector<Binding> out;
 
     auto add = [&out](const KeyChord& c, const std::wstring& spec, const std::wstring& setting,
@@ -63,8 +60,8 @@ std::vector<Binding> Effective(const Keymap& km, const Overrides& overrides) {
     };
 
     for (const auto& hk : km.hotkeys) {
-        // 覆盖优先；哨兵 = 用户点了"清除"，是**显式解绑**，不能再回落默认键。
-        std::wstring key = ResolveKey(hk.setting, hk.key, overrides);
+        // 哨兵 = 用户点了"清除"，是**显式解绑**，不能再回落默认键。
+        std::wstring key = ResolveKey(hk.setting, hk.key);
         if (key == kHotkeyDisabled) continue;
         if (key.empty()) continue;
 
@@ -127,9 +124,8 @@ std::wstring TextFor(const std::wstring& spec, const Keymap& km,
     return std::wstring();
 }
 
-std::wstring TextFor(const std::wstring& spec, const Keymap& km, const Overrides& overrides,
-                     bool allowSequences) {
-    return TextFor(spec, km, Effective(km, overrides), allowSequences);
+std::wstring TextFor(const std::wstring& spec, const Keymap& km, bool allowSequences) {
+    return TextFor(spec, km, Effective(km), allowSequences);
 }
 
 // 身份 → 规格。名字从命令表反查（FindCommand 双向都认），于是调用点只写枚举。
@@ -148,8 +144,8 @@ std::wstring TextForCmd(CmdId id, const std::wstring& arg, const Keymap& km,
 }
 
 std::wstring TextForCmd(CmdId id, const std::wstring& arg, const Keymap& km,
-                        const Overrides& overrides, bool allowSequences) {
-    return TextFor(SpecOf(id, arg), km, Effective(km, overrides), allowSequences);
+                        bool allowSequences) {
+    return TextFor(SpecOf(id, arg), km, Effective(km), allowSequences);
 }
 
 }  // namespace keybinding

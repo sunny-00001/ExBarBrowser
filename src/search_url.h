@@ -29,4 +29,17 @@ std::wstring Trim(const std::wstring& s);
 // （见 tests/search_url_test.cpp），要改就是一次有测试兜底的改动。
 std::wstring Build(const std::wstring& query, const std::wstring& scope);
 
+// 搜索视图的两种口径前缀，标题构造与"是不是搜索视图"判据共用同一份定义。
+inline constexpr wchar_t kSearchTitlePrefix[] = L"搜索: ";
+inline constexpr wchar_t kSearchParsingPrefix[] = L"search-ms:";
+
+// 当前视图是不是搜索结果视图。
+//
+// 【两种口径都要认】导航完成回调给的 path 来自 PidlName
+// （SIGDN_DESKTOPABSOLUTEPARSING），搜索文件夹在该口径下是 "search-ms:..."；
+// 而状态快照/标题用的是我们给的显示名 "搜索: ..."。只认一种会让另一条路径
+// 误判（典型：进搜索结果的第一条完成回调就把 searchFrom 清掉）。
+// 放这里是为了让 app_nav（清搜索状态）与视图模式策略（豁免）共用同一判据。
+bool IsSearchTitle(const std::wstring& path);
+
 }  // namespace searchurl

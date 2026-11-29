@@ -34,4 +34,11 @@ std::wstring Build(const std::wstring& query, const std::wstring& scope) {
     return L"search-ms:query=" + EscapeQuery(query) + L"&crumb=location:" + scope + L"&";
 }
 
+bool IsSearchTitle(const std::wstring& path) {
+    // 显示名（我们给的标题/快照）与 shell 解析名（完成回调的 path）两种口径。
+    // 前缀常量与标题构造共用（见 search_url.h）。
+    return path.rfind(kSearchTitlePrefix, 0) == 0 ||
+           path.rfind(kSearchParsingPrefix, 0) == 0;
+}
+
 }  // namespace searchurl

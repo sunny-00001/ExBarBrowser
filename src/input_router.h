@@ -38,18 +38,30 @@ struct BindingRow {
     // 只有 custom / unbound 两个派生位，不足以反推出"默认键"：默认值可能是
     // 键位表里的，也可能是 SystemKeyFor 兜底出来的，界面不该分这两者
     // （用户看到的都是"默认"），但**必须**能分出"我改过 / 我清过"。
-    bool custom = false;   // 覆盖表里有这个 setting 且值不是解绑哨兵
-    bool unbound = false;  // 覆盖表里是解绑哨兵（用户点了"清除"）
+    bool custom = false;   // keymap.json 里这条写的不是出厂值（我改过）
+    bool unbound = false;  // keymap.json 里这条是解绑哨兵（用户点了"清除"）
     // 系统原生兜底键（keymap::SystemKeyFor）。空 = 这条命令没有系统原生键。
     // 只用于右栏"默认：Ctrl+L"的说明，不参与"按得出来"的判定（那是 Effective 的事）。
     std::wstring nativeKey;
+
+    // ---- 鼠标规则投影（仅鼠标表用；键盘/序列表这几位都是默认）----
+    // 鼠标规则不是"一个键"，而是 目标区 × 按钮 × 触发 × 修饰键 的四元组。
+    // 投影成 BindingRow 是为了让管理器的筛选/搜索/排序/详情面板能零改动复用：
+    // setting = GestureId（稳定身份）、key = 手势摘要文本、scope = 目标区名。
+    bool isMouse = false;
+    int mouseTarget = 0;
+    int mouseButton = 0;
+    int mouseTrigger = 0;
+    int mouseMods = 0;
+    bool mouseBuiltin = false;   // 内置默认规则（文件缺失时才有），只读
+    bool actionReady = false;    // action=command 且命令非空（可用命令名编辑）
 };
 
 class InputRouter {
 public:
     // cfg 由 App 注入（转发到 Config），输入端不再直接依赖 config 单例（R15）。
     void Init(HWND main, const Theme& theme, InputConfig& cfg);
-    void Reload();  // 键位覆盖 / 鼠标规则变化后调用
+    void Reload();  // 键位表 / 鼠标规则变化后调用
 
     // 序列总览弹窗（Ctrl+Shift+P / 命令面板）：取数与派发由宿主注入，
     // 本模块只负责把键盘消息交给弹窗（保持"输入端只发命令"的纪律）。
@@ -108,14 +120,41 @@ public:
 
     // ---- 管理器 ----
     const std::vector<BindingRow>& Rows() const { return rows_; }
+    // 鼠标规则投影行（鼠标表用）。getter 直接读 MouseRules 单例投影，
+    // 不缓存——鼠标规则改动走下面的写接口 + Reload，单例已经是唯一真相。
+    std::vector<BindingRow> BuildMouseRows() const;
+    // 按 setting 精确写入 —— 快捷键管理器的唯一入口。
+    // 【为什么必须按 setting 而不是按 command】一个 command 可以对应多条 setting
+    // （keymap.json 里 FocusAddress 有 3 条、TabNext/TabPrev/… 各 2 条）。按 command
+    // 匹配只会命中第一条：用户改第二条时，界面看着没变，撤销还会把旧键写到第一条上。
+    // setting 是那一行的身份，改哪条就写哪条。
+    bool SetKeyForSetting(const std::wstring& setting, const std::wstring& key);
+    bool ResetKeyForSetting(const std::wstring& setting);
+    // 按 command 名写入 —— AI / 命令面板的口径（通话里只有 command 没有 setting）。
+    // 语义：只改**首个**绑定该命令的 setting。GUI 不要用这两条，它无法表达"改的是哪行"。
     bool SetKeyForCommand(const std::wstring& command, const std::wstring& key);
-    // 把一条命令的键位**还原成默认**：删掉它的覆盖项，而不是写空串/哨兵。
-    // 【为什么必须删而不是写空】写空串会被 ResolveKey 原样返回，BuildBindings 见到空键
-    // 就跳过 —— 那条命令反而**按不出来**了，与"恢复默认"正好相反。写哨兵更糟：
-    // 哨兵是"显式解绑"，是用户主动清掉的语义。只有删掉覆盖项才会回落到
-    // keymap.json 的默认值 / 系统原生键。
     bool ResetKeyForCommand(const std::wstring& command);
     void ResetDefaults();
+    // 序列键写入（按 command 定位，因为 seq 文本本身会被改）。
+    // 状态机随 Reload 一起重建 —— 序列的"多键 + 超时 + 唯一匹配"全在那张表里，
+    // 只改文件不重建等于"界面显示新序列、按下去还是旧的"。
+    bool SetSequence(const std::wstring& command, const std::wstring& seq);
+    bool RemoveSequence(const std::wstring& command);
+    bool ResetSequence(const std::wstring& command);
+    // 全部序列恢复出厂（只动 sequences，不碰组合键）。
+    void ResetAllSequences();
+    // 最近一次写盘是否失败。批次内写入只标脏、EndBatch 才落盘，所以调用方在批次
+    // 结束后查这一位，才知道"刚才那批改动有没有真的存下来"。
+    bool LastWriteFailed() const { return lastWriteFailed_; }
+
+    // ---- 鼠标规则写回（鼠标快捷键管理视图）----
+    // 与键盘键位不同：鼠标规则的内存真相在 MouseRules 单例，写回=改单例 + Save
+    // mouse.json + Reload 重建。gesture id 见 MouseRules::GestureId。
+    // 每个方法返回 false 时查 LastWriteFailed() 区分"写盘失败"与"参数非法/被占用"。
+    bool AddMouseRule(const MouseRule& r);
+    bool UpdateMouseRule(int oldTarget, int oldButton, int oldTrigger, int oldMods,
+                         const MouseRule& r);
+    bool RemoveMouseRule(int target, int button, int trigger, int mods);
 
     // ---- 批量改键（事务式）----
     //
@@ -200,6 +239,9 @@ private:
     // 弹窗回灌的序列前缀（"g" / "gg"）：重跑状态机判定唯一匹配。
     // 返回 true = 已唯一匹配并执行（弹窗应关闭）。
     bool SeqKeyFeed(const std::wstring& prefix);
+    // 序列没成命令时，把已经吃进去的字母按 WM_CHAR 还给焦点窗口（键入定位）。
+    // 见 FeedSequence 里的说明：序列首键占掉 16/26 个字母，不还就等于砍掉 type-ahead。
+    void ReplaySeqLetters();
 
     HWND main_ = nullptr;
     HWND textEntryRoot_ = nullptr;
@@ -214,11 +256,32 @@ private:
     std::function<void(const std::wstring&)> modeOpener_;
     std::vector<BindingRow> rows_;
 
+    // ---- 序列字母的回落缓冲 ----
+    // 钩子把裸字母吞给 UI 线程后，首键是序列前缀的字母（{b,c,d,e,f,g,n,p,q,s,t,
+    // v,w,x,y,z} 共 16 个）会先挂起等第二键；用户其实只是想"按首字母跳过去"时，
+    // 这些字母原本就此蒸发。这里按序记下，序列**没变成命令**（失配 / 超时）时
+    // 原样还给焦点窗口做键入定位。
+    std::wstring seqLetters_;
+    HWND seqLettersFocus_ = nullptr;  // 最后一次按键的焦点（还给它，不还给"当前"焦点）
+
     // ---- 批量改键的事务状态 ----
     int batchDepth_ = 0;      // >0 = 正在批次内（只改内存，不落盘）
     bool batchDirty_ = false; // 这一批有没有真正改动过（没改就不必重建）
+    // ---- 这次改的是哪几条（写回 keymap.json 时只动它们）----
+    //
+    // 【为什么需要】data/keymap.json 现在是**用户也会手改**的文件（唯一真相）。
+    // 若每次写回都把内存里 112 条 key 全铺一遍，那么"程序开着时手改文件、随后在
+    // 管理器里改一个键"会把其余手改**静默覆盖**成启动时的旧值 —— 一份被声明为
+    // 唯一真相的文件，绝不能被这样回写。只写真正改过的那几条，其余交给文件。
+    std::vector<std::wstring> dirtySettings_;
+    bool dirtyAll_ = false;   // 「还原全部默认」：确实要重写每一条
+    std::vector<std::wstring> dirtySeqCommands_;  // 序列按 command 定位（seq 文本会被改）
+    void MarkDirty(const std::wstring& setting);
+    void MarkSeqDirty(const std::wstring& command);
     // 落盘 + 重建的唯一出口：批次内只标脏，批次外立即执行。
-    void CommitWrite();
+    // 返回 false = 写盘失败（改动只在内存里，重启会丢）；调用方必须说给用户听。
+    bool CommitWrite();
+    bool lastWriteFailed_ = false;
 
     PendingClick pending_;
     POINT downPt_{};

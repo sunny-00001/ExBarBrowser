@@ -20,11 +20,13 @@
 #include "search_scope.h"         // searchscope::RangeLabel / kRangeCount（范围档位唯一来源）
 #include "settings_bounds.h"      // 整型设置的数值域（与 config_io 的读盘夹取同一份）
 #include "settings_reg_table.h"
+#include "settings_reg_table_appearance.h"  // detail::AppendAppearanceEntries（外观三项）
 #include "settings_reg_table_hotkey.h"
 #include "settings_reg_table_bookmark.h"
 #include "settings_reg_table_readonly.h"   // detail::AppendReadonlyEntries（只读三组）
 #include "settings_reg_valid.h"   // BoolSet / IntSet / StrEnumSet / *Value
 #include "status_segs.h"          // Seg_Count：statusSegs 的取值上界（纯枚举，不拖 UI 依赖）
+#include "tab_shape.h"            // tabshape::kClassic / kSlant（标签形状标识唯一来源）
 #include "theme.h"                // thememode::kSystem / kDark / kLight（档位标识唯一来源）
 #include "view_modes.h"           // viewmode::kModes：视图档位标签的唯一来源
 
@@ -42,16 +44,11 @@ static_assert(kGroupByMax == viewmode::kSortGroupCount - 1,
 namespace settings_reg {
 namespace {
 
-// doc 里引用数值域时用这个拼，而不是手写"（1..200）"。
-//
-// 【为什么值得一个函数】doc 是**给 AI 的决策依据**（tools/list 的说明），
-// 手写的范围注释在有人改过 limits 之后不会跟着变 —— 于是出现"说明说 20..80、
-// 写入其实接受 20..100"，AI 据此选了 90，报错原因与说明互相矛盾，它只能靠猜。
-// 让这段文字由同一对常量生成，就不可能对不上。
-//
-// 只产出 "lo..hi" 这半截，圆括号与前后文由调用方写：不同项的 doc 句式不同
-// （「（像素，120..600）：」/「（1..100）：」），把括号也定死反而逼着各处去
-// 拆字符串。
+// doc 里引用数值域时用这个拼，而不是手写"（1..200）"：doc 是给 AI 的决策依据，
+// 手写范围在有人改过 limits 后不会跟着变 —— 于是"说明 20..80、实际收 20..100"，
+// AI 选 90 后报错与说明互相矛盾。同一对常量生成就不可能对不上。
+// 只产出 "lo..hi" 这半截：不同项 doc 句式不同（「（像素，120..600）：」/
+// 「（1..100）：」），括号与前后文交给调用方，定死反而逼着各处拆字符串。
 std::wstring RangeText(int lo, int hi) {
     return std::to_wstring(lo) + L".." + std::to_wstring(hi);
 }
@@ -66,6 +63,16 @@ std::vector<Option> IntOptions(const viewmode::ViewMode* modes, int count) {
         o.value = json::Value::MakeInt(i);
         out.push_back(std::move(o));
     }
+    return out;
+}
+
+// 系统文件夹档的选项：跟随全局（-1）+ 8 档（与 viewMode 共用同一份标签）。
+std::vector<Option> SysFolderModeOptions() {
+    std::vector<Option> out = IntOptions(viewmode::kModes, viewmode::kCount);
+    Option follow;
+    follow.label = L"跟随全局";
+    follow.value = json::Value::MakeInt(-1);
+    out.insert(out.begin(), follow);
     return out;
 }
 
@@ -103,28 +110,9 @@ std::vector<Option> MakeBoolOptions() {
     return out;
 }
 
-// 字符串枚举项：值 = 稳定标识（落盘/命令用），label = 中文显示名。
-std::vector<Option> MakeStrOptions(std::initializer_list<std::pair<const wchar_t*, const wchar_t*>> pairs) {
-    std::vector<Option> out;
-    for (const auto& p : pairs) {
-        Option o;
-        o.label = p.second;
-        o.value = json::Value::MakeStr(p.first);
-        out.push_back(std::move(o));
-    }
-    return out;
-}
-
-// 枚举项里的取值清单（给 StrEnumSet 的合法值集合用）。
-//
-// 【为什么从同一张表取】合法值与显示名分开写两份时，改了一处忘了另一处，
-// 表现是"下拉里有的选项写进去就被拒"。这里让它们同源。
-std::vector<std::wstring> OptionValues(const std::vector<Option>& options) {
-    std::vector<std::wstring> out;
-    for (const auto& o : options)
-        if (o.value.IsString()) out.push_back(o.value.str);
-    return out;
-}
+// 字符串枚举项的造表与取值清单（MakeStrOptions / OptionValues）住在 settings_reg.h：
+// 它们与 struct Option 是同一件事的两面，放在一起才不会出现"下拉里有、却写不进
+// 去"的分叉；表本体拆成多个 TU 之后，辅助函数跟着拆必然出现"改一处要动三个文件"。
 
 }  // namespace
 
@@ -142,23 +130,11 @@ const std::vector<Entry>& Table() {
         Config& cfg = Config::Get();
         Settings& m = cfg.mutableSettings();
 
-        // ---- 外观 ----
-        // 深浅色档位：以前恒跟随系统（theme.cpp 直接读注册表），于是"晚上想用
-        // 深色"必须把整个 Windows 一起改。强制档是文件管理器的标配。
-        // 取值与显示名同表（OptionValues 从同一份 options 取），改一处不会分叉。
-        const std::vector<Option> themeModeOptions =
-            MakeStrOptions({{thememode::kSystem, L"跟随系统"}, {thememode::kDark, L"深色"},
-                            {thememode::kLight, L"浅色"}});
-        // 大小写不是语义的一部分：存 "DARK" 会让读盘那侧（只认小写的三个标识）
-        // 把它当成非法值回落到 system —— 规范形（小写）由 norm 一次定义。
-        const settings_reg::StrSpec themeModeSpec{
-            L"themeMode", OptionValues(themeModeOptions),
-            [](std::wstring s) { return str::Lower(std::move(s)); }};
-        v.push_back({L"themeMode", Kind::Str,
-                     [](const Settings& s) { return json::Value::MakeStr(s.themeMode); },
-                     themeModeSpec.SetterFor(&m.themeMode),
-                     L"深浅色：system 跟随系统 / dark 强制深色 / light 强制浅色（立即生效）",
-                     L"appearance", themeModeOptions, 0, 0, themeModeSpec.CanonFor()});
+        // ---- 外观（深浅色 / 亚克力材质开关 / 圆角）----
+        // 三项都只改调色板或窗口属性、不碰运行时状态，落地层是同一个 ApplyTheme，
+        // 且材质反复改过（云母两档先后下线）—— 单独成段，内容见
+        // settings_reg_table_appearance.cpp。
+        detail::AppendAppearanceEntries(v, m);
 
         // ---- 标签栏 ----
         v.push_back({L"tab", Kind::Bool,
@@ -209,6 +185,22 @@ const std::vector<Entry>& Table() {
                      L"标签最大宽度（逻辑像素，" + RangeText(kTabMaxWidthMin, kTabMaxWidthMax) +
                          L"）：长标题在上限处省略；不得低于 tabMinWidth",
                      L"bar_tab", {}, kTabMaxWidthMin, kTabMaxWidthMax});
+        // ---- 标签形状 ----
+        // classic = 经典圆角矩形（默认）；slant = 斜切顶角 + 凸弧侧边。
+        // 稳定标识而不是下标：落盘值会被人手改，中文或下标都撑不住一次枚举增删
+        // （理由与 themeMode / tabNewPos 同源，见 config.h 的 themeMode 注释）。
+        const std::vector<Option> tabShapeOptions =
+            MakeStrOptions({{tabshape::kClassic, L"经典圆角"}, {tabshape::kSlant, L"斜切弧边"}});
+        // 大小写不是语义的一部分：存 "SLANT" 应该生效 —— 规范形（小写）由 norm
+        // 一次定义，setter 与 canon 共用它（见 StrSpec 的说明）。
+        const settings_reg::StrSpec tabShapeSpec{
+            L"tabShape", OptionValues(tabShapeOptions),
+            [](std::wstring s) { return str::Lower(std::move(s)); }};
+        v.push_back({L"tabShape", Kind::Str,
+                     [](const Settings& s) { return json::Value::MakeStr(s.tabShape); },
+                     tabShapeSpec.SetterFor(&m.tabShape),
+                     L"标签形状：classic 经典圆角矩形 / slant 斜切顶角 + 凸弧侧边（立即重绘）",
+                     L"bar_tab", tabShapeOptions, 0, 0, tabShapeSpec.CanonFor()});
         // 新标签位置的取值与显示名是**同一张表**：落盘用 "after_current"（跨软件
         // 契约），界面显示"当前右侧"。两张表分叉时，界面显示的下拉项会写不进配置。
         //
@@ -234,43 +226,38 @@ const std::vector<Entry>& Table() {
                      L"新标签位置：after_current 当前右侧 / end 最右（旧值 right 等价于 end）",
                      L"bar_tab", tabNewPosOptions, 0, 0, tabNewPosSpec.CanonFor()});
         v.push_back({L"confirmCloseTabs", Kind::Bool,
-                     [](const Settings& s) { return json::Value::MakeBool(s.confirmCloseTabs); },
-                     BoolSet(&m.confirmCloseTabs, L"confirmCloseTabs"),
+                     [](const Settings& s) { return json::Value::MakeBool(s.confirmCloseTabs); }, BoolSet(&m.confirmCloseTabs, L"confirmCloseTabs"),
                      L"关闭窗口且多于一个标签时先确认：最后一个标签关闭（= 退出程序）不弹", L"bar_tab"});
         v.push_back({L"tabDragScrollMs", Kind::Int,
-                     [](const Settings& s) { return json::Value::MakeInt(s.tabDragScrollMs); },
-                     IntSet(&m.tabDragScrollMs, L"tabDragScrollMs", kTabDragScrollMsMin,
-                            kTabDragScrollMsMax),
-                     L"标签拖拽滚动周期（ms，" + RangeText(kTabDragScrollMsMin,
-                                                      kTabDragScrollMsMax) +
-                         L"）：拖到条边缘时自动滚动的步进间隔",
+                     [](const Settings& s) { return json::Value::MakeInt(s.tabDragScrollMs); }, IntSet(&m.tabDragScrollMs, L"tabDragScrollMs", kTabDragScrollMsMin, kTabDragScrollMsMax),
+                     L"标签拖拽滚动周期（ms，" + RangeText(kTabDragScrollMsMin, kTabDragScrollMsMax) + L"）：拖到条边缘时自动滚动的步进间隔",
                      L"bar_tab", {}, kTabDragScrollMsMin, kTabDragScrollMsMax});
         v.push_back({L"closedTabLimit", Kind::Int,
-                     [](const Settings& s) { return json::Value::MakeInt(s.closedTabLimit); },
-                     IntSet(&m.closedTabLimit, L"closedTabLimit", kClosedTabLimitMin,
-                            kClosedTabLimitMax),
-                     L"关闭标签历史上限（" + RangeText(kClosedTabLimitMin, kClosedTabLimitMax) +
-                         L"）：Ctrl+Shift+T 能连续回退几步",
+                     [](const Settings& s) { return json::Value::MakeInt(s.closedTabLimit); }, IntSet(&m.closedTabLimit, L"closedTabLimit", kClosedTabLimitMin, kClosedTabLimitMax),
+                     L"关闭标签历史上限（" + RangeText(kClosedTabLimitMin, kClosedTabLimitMax) + L"）：Ctrl+Shift+T 能连续回退几步",
                      L"bar_tab", {}, kClosedTabLimitMin, kClosedTabLimitMax});
+        // ---- 新标签与溢出策略（P2）----
+        const settings_reg::StrSpec newTabPathSpec{L"tabNewDefaultPath", {}, [](std::wstring s) { return pathutil::ToShellPath(s); }};
+        v.push_back({L"tabNewDefaultPath", Kind::Str,
+                     [](const Settings& s) { return json::Value::MakeStr(s.tabNewDefaultPath); }, newTabPathSpec.SetterFor(&m.tabNewDefaultPath),
+                     L"新标签页默认目录（留空=此电脑；填完整路径，不可打开时回落此电脑）", L"bar_tab", {}, 0, 0, newTabPathSpec.CanonFor()});
+        const settings_reg::StrSpec overflowSpec{L"tabOverflowMenu", {L"hidden", L"all"}, [](std::wstring s) { return str::IEquals(s.c_str(), L"all") ? std::wstring(L"all") : std::wstring(L"hidden"); }};
+        v.push_back({L"tabOverflowMenu", Kind::Str,
+                     [](const Settings& s) { return json::Value::MakeStr(s.tabOverflowMenu); }, overflowSpec.SetterFor(&m.tabOverflowMenu),
+                     L"» 溢出菜单：hidden=只列看不见的标签 / all=列出全部", L"bar_tab",
+                     MakeStrOptions({{L"hidden", L"仅隐藏标签"}, {L"all", L"全部标签"}}), 0, 0, overflowSpec.CanonFor()});
         // ---- 标签栏动效与拖出成窗（P0 交互做成设置：偏好而非正确性，须可关）----
         v.push_back({L"tabAnimMs", Kind::Int,
-                     [](const Settings& s) { return json::Value::MakeInt(s.tabAnimMs); },
-                     IntSet(&m.tabAnimMs, L"tabAnimMs", kTabAnimMsMin, kTabAnimMsMax),
-                     L"让位动画时长（ms，" + RangeText(kTabAnimMsMin, kTabAnimMsMax) +
-                         L"）：0 = 关闭动画；下一次拖拽生效",
+                     [](const Settings& s) { return json::Value::MakeInt(s.tabAnimMs); }, IntSet(&m.tabAnimMs, L"tabAnimMs", kTabAnimMsMin, kTabAnimMsMax),
+                     L"让位动画时长（ms，" + RangeText(kTabAnimMsMin, kTabAnimMsMax) + L"）：0 = 关闭动画；下一次拖拽生效",
                      L"bar_tab", {}, kTabAnimMsMin, kTabAnimMsMax});
         v.push_back({L"tabDragGhost", Kind::Bool,
-                     [](const Settings& s) { return json::Value::MakeBool(s.tabDragGhost); },
-                     BoolSet(&m.tabDragGhost, L"tabDragGhost"),
+                     [](const Settings& s) { return json::Value::MakeBool(s.tabDragGhost); }, BoolSet(&m.tabDragGhost, L"tabDragGhost"),
                      L"拖动标签时画跟随光标的浮层（原位置留空）：关掉则只剩插入线",
                      L"bar_tab"});
         v.push_back({L"tabTearOffDy", Kind::Int,
-                     [](const Settings& s) { return json::Value::MakeInt(s.tabTearOffDy); },
-                     IntSet(&m.tabTearOffDy, L"tabTearOffDy", kTabTearOffDyMin,
-                            kTabTearOffDyMax),
-                     L"拖出成窗磁吸阈值（逻辑像素，" +
-                         RangeText(kTabTearOffDyMin, kTabTearOffDyMax) +
-                         L"）：0 = 关闭拖出成窗（右键菜单仍可）",
+                     [](const Settings& s) { return json::Value::MakeInt(s.tabTearOffDy); }, IntSet(&m.tabTearOffDy, L"tabTearOffDy", kTabTearOffDyMin, kTabTearOffDyMax),
+                     L"拖出成窗磁吸阈值（逻辑像素，" + RangeText(kTabTearOffDyMin, kTabTearOffDyMax) + L"）：0 = 关闭拖出成窗（右键菜单仍可）",
                      L"bar_tab", {}, kTabTearOffDyMin, kTabTearOffDyMax});
 
         // ---- 导航栏 ----
@@ -288,20 +275,20 @@ const std::vector<Entry>& Table() {
                      [](const Settings& s) { return json::Value::MakeInt(s.navBarSearchWidth); },
                      IntSet(&m.navBarSearchWidth, L"navBarSearchWidth", kNavBarSearchWidthMin,
                             kNavBarSearchWidthMax),
-                     L"导航栏搜索框宽度（逻辑像素，" +
-                         RangeText(kNavBarSearchWidthMin, kNavBarSearchWidthMax) +
+                     L"导航栏搜索框宽度（逻辑像素，" + RangeText(kNavBarSearchWidthMin, kNavBarSearchWidthMax) +
                          L"）：窗口太窄时仍按地址框最小宽整体收起",
                      L"bar_nav", {}, kNavBarSearchWidthMin, kNavBarSearchWidthMax});
         v.push_back({L"navBarAddressMinWidth", Kind::Int,
-                     [](const Settings& s) {
-                         return json::Value::MakeInt(s.navBarAddressMinWidth);
-                     },
+                     [](const Settings& s) { return json::Value::MakeInt(s.navBarAddressMinWidth); },
                      IntSet(&m.navBarAddressMinWidth, L"navBarAddressMinWidth",
                             kNavBarAddressMinWidthMin, kNavBarAddressMinWidthMax),
-                     L"导航栏地址框最小宽（逻辑像素，" +
-                         RangeText(kNavBarAddressMinWidthMin, kNavBarAddressMinWidthMax) +
+                     L"导航栏地址框最小宽（逻辑像素，" + RangeText(kNavBarAddressMinWidthMin, kNavBarAddressMinWidthMax) +
                          L"）：低于此宽就收起搜索框",
                      L"bar_nav", {}, kNavBarAddressMinWidthMin, kNavBarAddressMinWidthMax});
+        v.push_back({L"navBarEditCaretAtEnd", Kind::Bool,
+                     [](const Settings& s) { return json::Value::MakeBool(s.navBarEditCaretAtEnd); },
+                     BoolSet(&m.navBarEditCaretAtEnd, L"navBarEditCaretAtEnd"),
+                     L"地址栏进入编辑时光标落在末尾（默认整条全选）", L"bar_nav"});
         // 最近访问上限：以前是代码里的裸数字（config.cpp 的 30），它直接决定
         // "下拉里能看到多少条"，写死在代码里就只能改代码重编译。同类的另外两个
         // 上限各有归属：搜索历史在"搜索"段、已关标签在"标签栏"段。
@@ -372,6 +359,19 @@ const std::vector<Entry>& Table() {
                      L"视图模式：0 超大图标 1 大 2 中 3 小 4 列表 5 详细信息 6 平铺 7 内容",
                      L"view", IntOptions(viewmode::kModes, viewmode::kCount), kViewModeMin,
                      kViewModeMax});
+        v.push_back({L"viewReapplyOnNav", Kind::Bool,
+                     [](const Settings& s) { return json::Value::MakeBool(s.viewPrefs.reapplyOnNavigate); },
+                     BoolSet(&m.viewPrefs.reapplyOnNavigate, L"viewReapplyOnNav"),
+                     L"导航后应用视图策略：关掉则完全不介入（纯 shell 行为）", L"view"});
+        v.push_back({L"viewFollowSystem", Kind::Bool,
+                     [](const Settings& s) { return json::Value::MakeBool(s.viewPrefs.followSystemDefault); },
+                     BoolSet(&m.viewPrefs.followSystemDefault, L"viewFollowSystem"),
+                     L"视图默认跟随系统：开=只有手动设置过的目录才记住视图（不重套、无跳变）；关=所有目录统一套全局档位", L"view"});
+        v.push_back({L"viewSysFolderMode", Kind::Int,
+                     [](const Settings& s) { return json::Value::MakeInt(s.viewPrefs.systemFolderMode); },
+                     IntSet(&m.viewPrefs.systemFolderMode, L"viewSysFolderMode", -1, kViewModeMax),
+                     L"系统文件夹（此电脑/回收站等）专属档位：-1 = 跟随全局", L"view",
+                     SysFolderModeOptions(), -1, kViewModeMax});
         v.push_back({L"sortMode", Kind::Int,
                      [](const Settings& s) { return json::Value::MakeInt(s.sortMode); },
                      IntSet(&m.sortMode, L"sortMode", kSortModeMin, kSortModeMax),
@@ -387,10 +387,15 @@ const std::vector<Entry>& Table() {
                      L"分组方式：0 不分组 1 类型 2 日期 3 大小", L"view",
                      IntOptions(viewmode::kGroupLabels, viewmode::kSortGroupCount), kGroupByMin,
                      kGroupByMax});
+        // 自绘文件列表：立即切换所有窗格；底层 shell 视图保持导航/选中同步。
+        v.push_back({L"customFileList", Kind::Bool,
+                     [](const Settings& s) { return json::Value::MakeBool(s.customFileList); },
+                     BoolSet(&m.customFileList, L"customFileList"),
+                     L"自绘文件列表：关=shell 视图，开=自绘列表。开启后不提供就地重命名/分组",
+                     L"view"});
 
         // ---- 窗格与面板 ----
-        // 窗格是"新标签套用"：ShellView 在创建时按配置初始化窗格宿主，
-        // 显示中的标签没有改这一项的接口。doc 必须说清，否则调完看不到变化。
+        // 窗格是"新标签套用"：显示中的标签不重建，doc 必须说清否则看不到变化。
         v.push_back({L"showNavPane", Kind::Bool,
                      [](const Settings& s) { return json::Value::MakeBool(s.showNavPane); },
                      BoolSet(&m.showNavPane, L"showNavPane"),

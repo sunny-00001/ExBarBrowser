@@ -18,10 +18,28 @@
 // 职责：只做"构建 + 执行 + 判成败 + 给出失败原因"，不碰任何文件语义。
 #pragma once
 #include <string>
+#include <vector>
 
 #include "common.h"
 
 namespace shellopexec {
+
+// 逐项结果回填（Commit 的可选出参）。
+//
+// 【为什么必须给"哪一项"而不只是"几项"】批量撤销/重做把 N 项合成一次
+// IFileOperation 之后，调用方只能拿到一个整体成败。而撤销记录必须**逐项**
+// 记账：只数个数时调用方只能整条记录保留或整条丢弃 ——
+//   · 整条保留 = 已撤掉的那几项以后每次重试都失败，把记录永久卡死；
+//   · 整条丢弃 = 真正没撤成的项也丢了撤销机会（用户以为撤回了）。
+// 所以这里回填 shell 在 Post*Item 里给出的**解析名**，由调用方按路径对号入座。
+//
+// 【口径】`done` 是**权威**的：只有出现在 done 里的项才算成功。用户中途点取消
+// 时，未轮到的项既不在 done 也不在 failed —— 调用方必须把它们当失败处理
+// （见 shellops::MatchDoneToOps）。
+struct ItemOutcome {
+    std::vector<std::wstring> done;    // Post*Item 的 hrResult 非失败
+    std::vector<std::wstring> failed;  // Post*Item 的 hrResult 失败
+};
 
 // HRESULT 的十六进制文本（给"文件操作失败"这类回执用）。
 // 为什么自己转：Windows 没有现成的 wchar_t 版本格式化函数，
@@ -79,7 +97,10 @@ public:
     //
     // 原实现只查 ①②，于是"用户取消了删除"在审计里被记成 ok=1、
     // "3 个文件被占用"被报成全部成功。③④ 就是补这两个洞。
-    bool Commit(std::wstring* why = nullptr);
+    //
+    // outcome（可空）：回填逐项成败的**解析名**，供批量调用方按路径对号入座。
+    // 单条调用不必传 —— 整体成败就够。
+    bool Commit(std::wstring* why = nullptr, ItemOutcome* outcome = nullptr);
 
     // 诊断用：排队成功数 / 排队失败数（Commit 内部也会用）。
     unsigned queued() const { return queued_; }

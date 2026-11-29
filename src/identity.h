@@ -29,6 +29,8 @@ constexpr wchar_t kBrandShort[] = L"ExBar";
 constexpr wchar_t kMainClass[] = L"ExBarBrowser_Main";
 constexpr wchar_t kViewAreaClass[] = L"ExBarBrowser_ViewArea";
 constexpr wchar_t kTabViewClass[] = L"ExBarBrowser_TabView";
+// 自绘文件列表（可选，盖在 ShellView 容器之上），类名与 shell 视图平级。
+constexpr wchar_t kCustomFileListClass[] = L"ExBarBrowser_CustomFileList";
 constexpr wchar_t kTabStripClass[] = L"ExBarBrowser_TabStrip";
 constexpr wchar_t kNavBarClass[] = L"ExBarBrowser_NavBar";
 constexpr wchar_t kStatusBarClass[] = L"ExBarBrowser_StatusBar";
@@ -52,12 +54,16 @@ constexpr wchar_t kNavPaneHostClass[] = L"ExBarBrowser_NavPaneHost";
 constexpr wchar_t kAiPanelHostClass[] = L"ExBarBrowser_AiPanel";
 // 状态栏 AI chip 上方的 peek 气泡：面板收起后的完成摘要 / 撤销 / 打开对话。
 constexpr wchar_t kAiStatusPeekClass[] = L"ExBarBrowser_AiStatusPeek";
+// 标签悬停预览浮层（WS_EX_NOACTIVATE 纯展示，不抢焦点）。
+constexpr wchar_t kTabHoverPreviewClass[] = L"ExBarBrowser_TabHoverPreview";
 // 设置对话框（三栏：分类 / 表单 / 说明）。与主窗口是父子关系（owner=主窗口），
 // 关掉主窗口时一并关闭。
 constexpr wchar_t kSettingsClass[] = L"ExBarBrowser_Settings";
 constexpr wchar_t kSeqHintClass[] = L"ExBarBrowser_SeqHint";
 constexpr wchar_t kSeqOverlayClass[] = L"ExBarBrowser_SeqOverlay";
 constexpr wchar_t kHotkeysClass[] = L"ExBarBrowser_Hotkeys";
+constexpr wchar_t kMouseRuleEditClass[] = L"ExBarBrowser_MouseRuleEdit";
+constexpr wchar_t kSequenceEditClass[] = L"ExBarBrowser_SequenceEdit";
 constexpr wchar_t kReportClass[] = L"ExBarBrowser_Report";
 // 长任务进度窗口（tool.dupfinder / tool.hash / tool.compare /
 // tool.diskusage / tool.topn 在工作线程上跑时给人工看的进度条）。

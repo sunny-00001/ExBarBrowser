@@ -15,12 +15,19 @@
 #include "common.h"
 #include "commands_ids.h"   // CmdId：双栏菜单项回传"哪条命令"（纯枚举，不拖 UI 依赖）
 #include "theme.h"
+#include "popup_list.h"   // PopupRow：建议列表候选行
 #include "nav_model.h"
 #include "tooltip_host.h"
 
 class NavBar {
 public:
-    using NavFn = std::function<void(const std::wstring&)>;
+    // 返回导航是否成功：失败时 CommitEdit 保留编辑框原文，让用户能直接改。
+    using NavFn = std::function<bool(const std::wstring&)>;
+    // 回车去处：裸 Enter 在当前标签；Ctrl+Enter 新标签；Shift+Enter 新窗口。
+    // 单独一条回调而不是给 NavFn 加参数：其余调用点（面包屑/历史/补全）都只在
+    // 当前标签导航，不该被迫带上一个恒为 Current 的参数。
+    enum class NavTarget { Current, NewTab, NewWindow };
+    using NavExFn = std::function<bool(const std::wstring&, NavTarget)>;
     using ActFn = std::function<void()>;
     using ViewFn = std::function<void(int fvm, int iconPx)>;
     using ListFn = std::function<std::vector<std::wstring>(bool backward)>;  // 最近的在前
@@ -134,6 +141,11 @@ public:
     void SetNavState(const NavState& st);
 
     void SetNavFn(NavFn fn) { onNavigate_ = std::move(fn); }
+    void SetNavExFn(NavExFn fn) { onNavigateEx_ = std::move(fn); }
+    // OLE 拖放（见 nav_bar_drop.cpp）：屏幕点是否落在地址框内 / 拖入的目录
+    // 是否提交导航。落点判定与数据解析分开，DragOver 只判落点，Drop 才解析。
+    bool IsAddressFieldPoint(POINT screen) const;
+    bool ApplyDroppedPath(POINT screen, const std::wstring& path);
     void SetBackFn(ActFn fn) { onBack_ = std::move(fn); }
     void SetForwardFn(ActFn fn) { onForward_ = std::move(fn); }
     void SetUpFn(ActFn fn) { onUp_ = std::move(fn); }
@@ -178,6 +190,8 @@ private:
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK EditProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK SearchProc(HWND, UINT, WPARAM, LPARAM);
+    // EDIT 的选区判据在 nav_bar_draw.cpp（父窗口要据此画 24px 蓝带）：
+    // 必须按真实选区 + 焦点判定，失焦后 EM_GETSEL 仍报旧选区但原生高亮已消失。
     // nav_bar_input.cpp：地址框子类安装与 SHAutoComplete 只在这里做，
     // g_oldEditProc 也只活在该 TU，避免生命周期文件与输入文件各持一份。
     void InstallEditSubclass(HWND edit);
@@ -204,9 +218,20 @@ private:
     // refocus=true 只用于"用户主动结束编辑"（Enter/Esc/Tab）。下拉菜单抢焦点时
     // 也会走 EndEdit，那时回焦会把焦点从弹层抢回视图，弹层立刻 WA_INACTIVE 关闭。
     void EndEdit(bool refocus = false);
-    void CommitEdit();
+    void CommitEdit(NavTarget target = NavTarget::Current);
     std::wstring AddressOfEdit() const;
     bool DoComplete();  // 返回 true = 有候选并已补全（Tab 才吃掉）
+    // 地址栏非模态建议列表（nav_bar_suggest.cpp）：输入即实时过滤候选，EDIT 始终保持焦点。
+    // UpdateSuggest 由 EN_CHANGE 驱动；BuildSuggestRows 生成候选；OnSuggestPick 提交选中项。
+    void BuildSuggestRows(const std::wstring& typed, std::vector<PopupRow>* rows,
+                          std::vector<std::wstring>* picks);
+    void UpdateSuggest();
+    void OnSuggestPick(const std::wstring& path);
+    void ShowCompleteList();  // ↓ 入口：保证建议列表已打开（兼容旧调用点）
+    // 地址栏右键菜单（EDIT 子类里截 WM_CONTEXTMENU）：标准编辑动作 +「粘贴并前往」。
+    void ShowEditContextMenu(HWND edit, POINT screen);
+    // 读剪贴板文本 → 填入编辑框 → 走同一条提交链。中键 / 右键项共用。
+    bool PasteAndGo();
 
     void ShowChildMenu(int partIndex, POINT screen);
     void ShowFoldMenu(POINT screen);
@@ -233,16 +258,28 @@ private:
     NavModel model_;
 
     std::vector<Btn> buttons_;
+    // 地址框三层（96dpi）：28 地址栏 → 26 外框 → 24 蓝底。
+    //   fieldRc_      = 28 地址栏区域（布局基准）
+    //   fieldFrameRc_ = 26 外框（1px 描边画它）
+    //   fieldSelRc_   = 24 蓝底（全选时画它，紧贴边框内侧）
     RECT fieldRc_{};
+    RECT fieldFrameRc_{};
+    RECT fieldSelRc_{};
     RECT dropRc_{};
     // 搜索框（地址框右侧，常驻）。形态对齐 exbar：左带点开「搜索范围」，
     // 中间是输入条，右带点开「搜索历史」。三段的判定与几何在 nav_bar_search.cpp，
     // 绘制在 nav_bar_draw.cpp，栏本体只管命中与命中后的转投。
     HWND search_ = nullptr;
-    RECT searchRc_{};       // 整个搜索框（边框由本栏画）
+    RECT searchRc_{};       // 28 搜索框区域
+    RECT searchFrameRc_{};  // 26 外框（1px 描边画它）
+    RECT searchSelRc_{};    // 24 内腔（EDIT 摆放与两条带的几何基准，本身不填色）
     RECT searchMenuRc_{};   // 左带：搜索范围
     RECT searchHistRc_{};   // 右带：搜索历史
     bool searchShown_ = false;  // 布局给了空间（窄窗口时整体收起）
+    // 搜索框是否持有焦点。底色跟着它走，与地址框 `editing_` 同一口径：
+    // 失焦 = 不铺底（透出栏底），聚焦 = editBg。见 DrawSearchBox。
+    // 由 SearchProc 的 WM_SETFOCUS/WM_KILLFOCUS 维护。
+    bool searchFocused_ = false;
     std::wstring searchText_;   // 输入框里的词（还没提交）
     SearchFn onSearch_;
     PopupFn onSearchScope_;
@@ -270,6 +307,7 @@ private:
     int hotSeg_ = -1;
     int hotChev_ = -1;
     int openChev_ = -1;   // 当前点开下拉菜单的面包屑级（-1 = 无）；用于分隔符展开态 › -> ⌄
+    bool openFold_ = false;  // 首个分隔符（折叠钮）的展开态，与 openChev_ 同口径
     bool tracking_ = false;
 
     bool editing_ = false;
@@ -287,6 +325,7 @@ private:
 
     MouseSink sink_;
     NavFn onNavigate_;
+    NavExFn onNavigateEx_;
     ActFn onBack_, onForward_, onUp_, onRefresh_;
     ViewFn onView_;
     ListFn historyList_;
@@ -301,4 +340,15 @@ private:
     ColumnsFn onColumns_;
     ZoomFn onZoom_;
     std::function<void()> refocus_;
+    // 编辑态弹层打开中（补全列表 / 右键菜单）：它们都是模态的，弹出时会抢走
+    // EDIT 的焦点。此时不能走 WM_KILLFOCUS 的 EndEdit（否则选中项还没提交
+    // 编辑框就没了）；弹层关闭后再恢复焦点。
+    bool completeListOpen_ = false;
+    // 填入建议项 / 提交期间抑制 EN_CHANGE：否则 SetWindowTextW 会再次触发
+    // UpdateSuggest，刚 Hide 的列表又被重建（表现为"选了没跳转、列表还开着"）。
+    bool suppressSuggest_ = false;
 };
+
+// OLE 拖放目标的注册/反注册（实现在 nav_bar_drop.cpp）。
+void NavDropAttach(HWND bar, NavBar* owner);
+void NavDropDetach(HWND bar);

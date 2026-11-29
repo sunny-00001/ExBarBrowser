@@ -6,6 +6,36 @@
 // 那套规则不一致，且超长路径直接返回空导致地址栏补全静默失效。
 #include "nav_model.h"
 
+#include "text_file.h"  // tf::IsDirectory：同级跳转时判断"ghost 后代层级"是否仍存在
+
+namespace {
+
+// path 相对 prefix 的"剩余段名"。用 nav::Prefixes 的段边界比，不能拿
+// wstring 前缀比 —— "C:\A" 是 "C:\AB" 的字符串前缀，但不是它的祖先目录。
+std::vector<std::wstring> LeavesAfter(const std::wstring& path, const std::wstring& prefix) {
+    std::vector<std::wstring> out;
+    const std::vector<std::wstring> full = nav::Prefixes(path);
+    const std::vector<std::wstring> head = nav::Prefixes(prefix);
+    if (head.empty() || full.size() <= head.size()) return out;
+    for (size_t k = 0; k < head.size(); ++k)
+        if (!str::IEquals(full[k], head[k])) return out;
+    for (size_t k = head.size(); k < full.size(); ++k) out.push_back(nav::Leaf(full[k]));
+    return out;
+}
+
+// 把段名嫁接到新基准路径下。盘根 "C:\" 要先缩成 "C:" 再拼，否则得到
+// "C:\\A" 这种 shell 不认的双斜杠。
+std::wstring AppendLeaves(std::wstring base, const std::vector<std::wstring>& leaves) {
+    while (base.size() > 2 && base.back() == L'\\') base.pop_back();
+    for (const auto& leaf : leaves) {
+        if (!base.empty() && base.back() != L'\\') base += L'\\';
+        base += leaf;
+    }
+    return base;
+}
+
+}  // namespace
+
 std::wstring NavModel::LeafOfPath(const std::wstring& path) { return nav::Leaf(path); }
 
 std::wstring NavModel::ParentOf(const std::wstring& path) { return nav::ParentOf(path); }
@@ -27,12 +57,38 @@ void NavModel::Clear() {
 void NavModel::SetPath(const std::wstring& path, const std::wstring& display) {
     if (path == path_ && display == display_) return;
 
-    // 向上导航时保留"被放弃的更深分支"：新路径正好是旧路径的父级
-    if (!path_.empty() && !path.empty() && ParentOf(path_) == path) {
-        ghostPath_ = path_;
-    } else if (path != path_) {
-        ghostPath_.clear();
+    if (!path_.empty() && !path.empty() && path != path_) {
+        // ① 又走回 ghost 分支内部（点 ghost 段返回，或在分支里继续上/下）：
+        //    ghost 仍是"比当前更深的那一支"，原样留着，Rebuild 按新深度截取。
+        //    但空 ghost 不能算"任何路径的前缀"——漏了这个守卫，第一次向上
+        //    导航就走不到 ②，ghost 永远建立不起来。
+        const bool stillInsideGhost = !ghostPath_.empty() && str::IStartsWith(ghostPath_, path);
+
+        // ② 向上导航：新路径是旧路径的祖先。连续向上时不能把 ghost 缩成一级 ——
+        //    若旧 ghost 还挂在旧路径下面，优先保留它（C:\A\B\C\D → 上到 C:\A 仍留 B/C/D）。
+        const bool wentUp = !stillInsideGhost && str::IStartsWith(path_, path);
+
+        if (stillInsideGhost) {
+            // 保留 ghostPath_，什么都不做。
+        } else if (wentUp) {
+            const std::vector<std::wstring> leaves = LeavesAfter(ghostPath_, path_);
+            ghostPath_ = leaves.empty() ? path_ : ghostPath_;
+        } else if (!ghostPath_.empty()) {
+            // ③ 横向移动（同级 / 祖先的同级）。Opus「导航后保留匹配子文件夹」：
+            //    新位置若有同样的后代层级（换个用户配置目录），ghost 嫁接到新位置；
+            //    层级对不上就丢掉 —— 留在那儿只会指向一条根本不存在的路径。
+            const std::vector<std::wstring> leaves = LeavesAfter(ghostPath_, path_);
+            const std::wstring candidate = AppendLeaves(path, leaves);
+            if (!leaves.empty() && tf::IsDirectory(candidate))
+                ghostPath_ = candidate;
+            else
+                ghostPath_.clear();
+        } else {
+            ghostPath_.clear();
+        }
     }
+    // 首次 SetPath / 清空路径都不该带着上一条路径的 ghost。
+    if (path.empty()) ghostPath_.clear();
 
     path_ = path;
     display_ = display;
@@ -58,7 +114,27 @@ void NavModel::Rebuild() {
         parts_.push_back({label, paths[k], false});
     }
 
-    if (!ghostPath_.empty()) parts_.push_back({LeafOf(ghostPath_), ghostPath_, true});
+    // 幽灵段：Opus 显示"上次最深位置的整条分支"，不是只有最后一级。
+    // 例：C:\A\B\C 上到 C:\A → 追加 B、C 两段；点 B 再上到 C:\A\B → 只剩 C。
+    // 两段列表都来自 Prefixes（唯一的切段实现），逐段比对确认 ghost 仍在当前路径
+    // 之下，避免展示一条与当前路径无关的"历史"。
+    if (!ghostPath_.empty()) {
+        const std::vector<std::wstring> ghostParts = nav::Prefixes(ghostPath_);
+        const size_t keep = paths.size();
+        if (ghostParts.size() > keep) {
+            bool aligned = true;
+            for (size_t k = 0; k < keep; ++k) {
+                if (!str::IEquals(ghostParts[k], paths[k])) {
+                    aligned = false;
+                    break;
+                }
+            }
+            if (aligned) {
+                for (size_t k = keep; k < ghostParts.size(); ++k)
+                    parts_.push_back({nav::CrumbLabel(ghostParts[k], k), ghostParts[k], true});
+            }
+        }
+    }
 }
 
 bool NavModel::ChildFolders(const std::wstring& folder,

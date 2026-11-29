@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <cstring>   // memcpy（BOM 分支按字节拷贝，避免未对齐的 wchar_t 读）
+#include <mutex>
 #include <vector>
 
 #include "str.h"
@@ -182,6 +183,63 @@ std::wstring ToExtended(const std::wstring& path) {
     return L"\\\\?\\" + p;
 }
 
+namespace {
+
+// LineSink 的唯一实例由调用方持有；这把锁保护它的句柄与轮转状态。
+//
+// 【为什么必须是"进程级单句柄 + 锁"】Windows 不允许重命名仍有打开句柄的
+// 文件（CreateFileW 没带 FILE_SHARE_DELETE 时直接失败）。所以只要有第二个
+// 持久句柄指着同一个文件，Rotate 就**静默失败** —— 日志从此只涨不转。
+// 以前 LineSink 是 thread_local（UI / worker / 钩子各一个句柄），正好踩这个：
+// 实测 .1 是 4.06 MB，而主日志能一路涨到 4 MB 以上不转。
+//
+// 加 FILE_SHARE_DELETE 不是解：那样改名会"成功"，但别的线程的句柄继续写
+// 那个已被改名的旧文件（现在是 .1），下一次它轮转时又会把新的小 .log 改名
+// 覆盖掉正在写的 .1 —— 丢的是日志内容，比不轮转更糟。
+//
+// 锁的代价可忽略：日志约 95 行/启动 + 运行期零散几行，一次 WriteFile 是
+// 微秒级；被替掉的旧实现是每行一次 CreateFile/Close（1.21 ms/行）。
+//
+// 【为什么是函数内静态而不是命名空间级变量】跨 TU 的静态初始化顺序未定义：
+// 本文件若在 log.cpp 的 `static tf::LineSink sink` 之后才构造，早到的日志就会
+// 用上一把未构造的 mutex（UB）。函数内静态由 C++11 保证"首次调用时构造且
+// 线程安全"，把顺序问题彻底消掉。
+std::mutex& SinkMutex() {
+    static std::mutex m;
+    return m;
+}
+
+// 轮转的唯一实现：把 path 改名成 <path>.1（旧的 .1 被覆盖）。
+//
+// 【为什么单独抽出来】AppendLine（每次开新句柄，按路径查大小）和
+// LineSink::Append（持久句柄，按句柄查大小）查大小的方式不同，但"改名"
+// 这一步必须逐字相同 —— 以前它在 log.cpp 与 CommandBus::Audit 里各写一遍，
+// 阈值不同、其余一样，改一处忘另一处就是两套行为。现在只剩这一个调用点。
+//
+// 【调用方必须先关句柄】Windows 不允许重命名仍有打开句柄的文件（没有
+// FILE_SHARE_DELETE 时直接失败），而 LineSink 平时一直开着 —— 所以它在
+// 调用前先 CloseHandle，下一次写入时重新打开。
+//
+// 【`.1` 必须内联在这个调用里】check_components 的「日志轮转」判据是
+// `MoveFileExW?\([^;]*\.1` —— 把 `path + L".1"` 提成一个变量，那条语句里就
+// 没有 `.1` 了，规则从此 0 命中：看着绿，实际任何地方照抄这段都逃得掉。
+// （以前靠"把 `.1` 挪到上一行"骗过检查器，是同一个假修的另一种写法。）
+void Rotate(const std::wstring& path) {
+    MoveFileExW(ToExtended(path).c_str(), ToExtended(path + L".1").c_str(),
+                MOVEFILE_REPLACE_EXISTING);
+}
+
+// 超阈值才转（路径版：给"每行都关句柄"的 AppendLine 用）。
+void RotateIfOver(const std::wstring& path, unsigned long long rotateAtBytes) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(ToExtended(path).c_str(), GetFileExInfoStandard, &fad) &&
+        ((static_cast<unsigned long long>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow) >
+            rotateAtBytes)
+        Rotate(path);
+}
+
+}  // namespace
+
 bool AppendLine(const std::wstring& path, const std::string& bytes,
                 unsigned long long rotateAtBytes, int checkEveryN) {
     // 轮转：每 checkEveryN 次调用查一次大小，超阈值改名为 <path>.1（只留一份）。
@@ -191,14 +249,7 @@ bool AppendLine(const std::wstring& path, const std::string& bytes,
     static int sinceCheck = 0;
     if (checkEveryN > 0 && ++sinceCheck >= checkEveryN) {
         sinceCheck = 0;
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (GetFileAttributesExW(ToExtended(path).c_str(), GetFileExInfoStandard, &fad) &&
-            ((static_cast<unsigned long long>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow) >
-                rotateAtBytes) {
-            const std::wstring old = path + L".1";
-            MoveFileExW(ToExtended(path).c_str(), ToExtended(old).c_str(),
-                        MOVEFILE_REPLACE_EXISTING);
-        }
+        RotateIfOver(path, rotateAtBytes);
     }
 
     HANDLE h = CreateFileW(ToExtended(path).c_str(), FILE_APPEND_DATA,
@@ -211,6 +262,61 @@ bool AppendLine(const std::wstring& path, const std::string& bytes,
                                nullptr) != FALSE &&
                      written == bytes.size());
     CloseHandle(h);
+    return ok;
+}
+
+LineSink::~LineSink() {
+    if (h_) CloseHandle(static_cast<HANDLE>(h_));
+}
+
+bool LineSink::Append(const std::wstring& path, const std::string& bytes,
+                      unsigned long long rotateAtBytes, int checkEveryN) {
+    // 【调用方必须保证只有一个 LineSink 实例】多实例 = 多句柄 = Rotate 必然
+    // 失败（见 SinkMutex 处的说明）。锁只防多线程，防不了多实例。
+    std::lock_guard<std::mutex> lk(SinkMutex());
+    // 路径变了（%TEMP% 被改 / 多实例共进程）就换文件。正常情况下永远不变，
+    // 但句柄绑的是具体路径，不判就会一直往旧文件里写。
+    if (h_ && path_ != path) {
+        CloseHandle(static_cast<HANDLE>(h_));
+        h_ = nullptr;
+    }
+    if (!h_) {
+        HANDLE h = CreateFileW(ToExtended(path).c_str(), FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        h_ = h;
+        path_ = path;
+        sinceCheck_ = 0;
+        sinceFlush_ = 0;
+    }
+    HANDLE h = static_cast<HANDLE>(h_);
+
+    DWORD written = 0;
+    const bool ok = bytes.empty() ||
+                    (WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &written,
+                               nullptr) != FALSE &&
+                     written == bytes.size());
+
+    // 每 32 行刷一次盘：崩溃最多丢 32 行，省掉的却是每行一次 FlushFileBuffers
+    // —— 那才是持久句柄里真正贵的部分，不刷就只是一次内存拷贝。
+    if (++sinceFlush_ >= 32) {
+        sinceFlush_ = 0;
+        FlushFileBuffers(h);
+    }
+
+    // 轮转：每 checkEveryN 行查一次大小，超阈值改名成 .1（只留一份）。
+    // 按句柄查（GetFileSizeEx）比按路径查更准：路径可能已被外部替换。
+    // 要改名就得先关句柄，关掉后下一次 Append 会自动重开。
+    if (checkEveryN > 0 && ++sinceCheck_ >= checkEveryN) {
+        sinceCheck_ = 0;
+        LARGE_INTEGER sz{};
+        if (GetFileSizeEx(h, &sz) && sz.QuadPart > static_cast<LONGLONG>(rotateAtBytes)) {
+            CloseHandle(h);
+            h_ = nullptr;
+            Rotate(path);
+        }
+    }
     return ok;
 }
 

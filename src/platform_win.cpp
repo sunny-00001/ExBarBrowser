@@ -1,6 +1,8 @@
 // 窗口类注册与自绘子窗口外壳（唯一实现）。见 platform_win.h。
 #include "platform_win.h"
 
+#include "theme.h"
+
 #include <string>
 #include <unordered_set>
 #include <uxtheme.h>
@@ -68,6 +70,69 @@ void ThemeControl(HWND h, bool dark, const wchar_t* subApp) {
     // 深色统一加 DarkMode_ 前缀；浅色就是后缀本身（Explorer / CFD 都是系统已知的 SubAppName）
     std::wstring name = dark ? (std::wstring(L"DarkMode_") + subApp) : subApp;
     SetWindowTheme(h, name.c_str(), nullptr);
+}
+
+void ThemeControlWithFont(HWND h, HFONT font, bool dark, const wchar_t* subApp) {
+    if (!h) return;
+    if (font) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    ThemeControl(h, dark, subApp);
+}
+
+HBRUSH ApplyCtlBackground(HDC dc, const ::Theme& theme, CtlBacking backing) {
+    if (!dc) return nullptr;
+    switch (backing) {
+    case CtlBacking::kField:
+        SetBkColor(dc, theme.editBg);
+        return theme.brEdit;
+    case CtlBacking::kSurface: {
+        // 与栏底同一判据：无材质是 bg，材质下是纯黑（遮罩里完全透明）。
+        // 画刷必须跟着这个判据走 —— 只改 BkColor 而返回 brBg 的话，
+        // 材质下会擦出一块 0x191919（被遮罩成 ~101），比栏底亮一档。
+        SetBkColor(dc, BarBackgroundFill(theme));
+        return BackdropFrameActive(theme) ? static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH))
+                                          : theme.brBg;
+    }
+    case CtlBacking::kListSurface: {
+        // 列表底比栏底亮一档（深色 #202020 vs #191919），所以判据传 listBg
+        // 而不是走 BarBackgroundFill —— 否则列表行间 1px 缝隙会露出栏底色。
+        SetBkColor(dc, SurfaceBackgroundFill(theme, theme.listBg));
+        return BackdropFrameActive(theme) ? static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH))
+                                          : theme.brList;
+    }
+    case CtlBacking::kTransparentSurface:
+        SetBkColor(dc, RGB(0, 0, 0));   // 黑 = 遮罩里完全透明，透出 DWM 材质
+        return static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    }
+    return nullptr;
+}
+
+bool DialogCtlColor(UINT msg, WPARAM w, const ::Theme& theme, LRESULT* result) {
+    if (!result) return false;
+    // 【深色+材质】框延伸区的子窗口像素是遮罩：实色底 bg(0x191919) 经
+    //   result = min(255, 材质 + 内容)
+    // 在 mica(32) 底上被洗成 ~54、acrylic(84) 底上 ~101。dimText(154) 压在
+    // 101 灰上对比度只有 1.6:1 ⇒ 读不清。改黑刷（黑=完全透材质）+ text 主文字色。
+    // 走 BackdropFrameActive 单一判据，off / 高对比度 / 浅色保持原实色口径。
+    const bool material = BackdropFrameActive(theme);
+    if (msg == WM_CTLCOLORSTATIC) {
+        HDC dc = reinterpret_cast<HDC>(w);
+        // 底色 = "与所在表面同色"，正好就是 kSurface 的语义（无材质 bg /
+        // 材质下纯黑遮罩 + 黑刷）。这里以前把 `material ? 黑 : bg` 又写了一遍，
+        // 与 ApplyCtlBackground 里的 kSurface 是同一件事的两份实现。
+        // 文字色仍按材质分：材质下用 text（dimText 压在 ~101 灰上只有 1.6:1）。
+        SetTextColor(dc, material ? theme.text : theme.sub);
+        *result = reinterpret_cast<LRESULT>(
+            ApplyCtlBackground(dc, theme, CtlBacking::kSurface));
+        return true;
+    }
+    if (msg == WM_CTLCOLOREDIT) {
+        HDC dc = reinterpret_cast<HDC>(w);
+        SetTextColor(dc, theme.text);
+        *result = reinterpret_cast<LRESULT>(ApplyCtlBackground(
+            dc, theme, material ? CtlBacking::kTransparentSurface : CtlBacking::kField));
+        return true;
+    }
+    return false;
 }
 
 }  // namespace win

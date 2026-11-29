@@ -7,6 +7,7 @@
 #include "app.h"
 
 #include "app_commands.h"
+#include "path_util.h"       // nav.go 的外部路径规范化（与 search.scope.set 同口径）
 #include "shortcut_clipboard.h"
 #include "text_file.h"   // tf::IsDirectory（go.powershell 的目录存在性判定）
 
@@ -81,6 +82,18 @@ void App::RegisterGoCommands() {
     });
     reg(CmdId::CmdRefresh, [this](const Args&) { RefreshActive(); return true; });
     reg(CmdId::NavViewMenu, [this](const Args&) { ShowViewMenuAt(); return true; });
+    // 任意路径导航：人侧六处入口（地址栏/面包屑/历史下拉/导航树/书签/分类弹层）
+    // 此前直调 NavigateActive —— 机器侧没有等价物（fs.open 会拒 ::{GUID}）。
+    // 这里不做存在性判定：Namespace 项没有文件系统实体，判了就永远进不去；
+    // 失败分流交给 NavigateActive 的 ReportNavFailure（人弹框 / 机器 NoteFailure）。
+    reg(CmdId::NavGo, [this](const Args& args) {
+        const std::wstring path = pathutil::ToShellPath(args.Str(L"path"));
+        if (path.empty()) {
+            CommandBus::Get().NoteFailure(L"缺少必填参数：path");
+            return false;
+        }
+        return NavigateActive(path, true);
+    });
 
     // ---------------- 路径 ----------------
     reg(CmdId::PathCopy, [this](const Args&) {

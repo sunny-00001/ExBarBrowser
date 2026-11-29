@@ -18,7 +18,7 @@
 namespace settings_reg {
 namespace detail {
 
-// 把快捷键管理器面板的六项追加到 v 末尾。
+// 把快捷键管理器面板的五项追加到 v 末尾。
 //
 // 【为什么收 Settings& 而不是自己 Config::Get()】IntSet 要的是"字段地址"，
 // 而地址必须取自**同一个** Settings 实例 —— 表里的 get lambda 也收同一个引用。

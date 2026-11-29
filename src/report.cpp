@@ -9,6 +9,7 @@
 #include "identity.h"
 #include "modal.h"
 #include "platform_win.h"
+#include "ui_draw.h"
 
 namespace {
 
@@ -62,25 +63,25 @@ LRESULT CALLBACK ReportProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!st) break;
         RECT rc;
         GetClientRect(h, &rc);
-        FillRect(reinterpret_cast<HDC>(w), &rc, st->theme->brBar);
+        ui::FillRectColor(reinterpret_cast<HDC>(w), rc,
+                              BarBackgroundFill(*st->theme));
         return 1;
     }
     case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLOREDIT:
-        if (st) {
-            HDC dc = reinterpret_cast<HDC>(w);
-            SetTextColor(dc, st->theme->text);
-            SetBkColor(dc, st->theme->editBg);
-            return reinterpret_cast<LRESULT>(st->theme->brEdit);
-        }
+    case WM_CTLCOLOREDIT: {
+        LRESULT r = 0;
+        if (st && st->theme &&
+            win::DialogCtlColor(m, w, *st->theme, &r))
+            return r;
         break;
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
         if (st) {
             RECT rc;
             GetClientRect(h, &rc);
-            FillRect(dc, &rc, st->theme->brBar);
+            ui::FillRectColor(dc, rc, BarBackgroundFill(*st->theme));
         }
         EndPaint(h, &ps);
         return 0;
@@ -120,7 +121,7 @@ void ShowReport(HWND owner, const Theme& theme, const std::wstring& title,
                                   ES_AUTOVSCROLL,
                               theme.S(16), theme.S(16), w - theme.S(32), h - theme.S(72),
                               hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (st.edit) SendMessageW(st.edit, WM_SETFONT, reinterpret_cast<WPARAM>(theme.font), TRUE);
+    if (st.edit) win::ThemeControlWithFont(st.edit, theme.font, theme.dark, L"CFD");
 
     st.copy = CreateWindowExW(0, L"BUTTON", L"复制全部", WS_CHILD | WS_VISIBLE,
                               w - theme.S(196), h - theme.S(44), theme.S(84), theme.S(28), hwnd,
@@ -131,9 +132,11 @@ void ShowReport(HWND owner, const Theme& theme, const std::wstring& title,
                                reinterpret_cast<HMENU>(IDCANCEL), GetModuleHandleW(nullptr),
                                nullptr);
     for (HWND b : {st.copy, st.close})
-        if (b) SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(theme.font), TRUE);
+        if (b) win::ThemeControlWithFont(b, theme.font, theme.dark, L"Explorer");
+    ApplyDarkTitleBar(hwnd, theme.dark);
 
     ApplyDarkTitleBar(hwnd, theme.dark);
+    ApplyBackdrop(hwnd, CurrentBackdropKind(), theme.dark);  // 深色全客户区延伸；低版本静默降级
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(hwnd, SW_SHOW);
     SetFocus(st.edit);

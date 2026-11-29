@@ -13,6 +13,7 @@
 
 #include "modal.h"
 #include "platform_win.h"
+#include "ui_draw.h"
 
 namespace {
 
@@ -100,9 +101,7 @@ struct PromptState {
 void RegisterClassOnce();
 
 void StyleControl(HWND h, const Theme& theme, const wchar_t* subApp) {
-    if (!h) return;
-    SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(theme.font), TRUE);
-    win::ThemeControl(h, theme.dark, subApp);
+    win::ThemeControlWithFont(h, theme.font, theme.dark, subApp);
 }
 
 void CreateLabel(HWND owner, const Theme& theme, const PromptLayout& L, HWND* out,
@@ -215,25 +214,18 @@ LRESULT CALLBACK PromptProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!st) break;
         RECT rc;
         GetClientRect(h, &rc);
-        FillRect(reinterpret_cast<HDC>(w), &rc, st->theme->brBar);
+        ui::FillRectColor(reinterpret_cast<HDC>(w), rc,
+                              BarBackgroundFill(*st->theme));
         return 1;
     }
     case WM_CTLCOLORSTATIC:
-        if (st) {
-            HDC dc = reinterpret_cast<HDC>(w);
-            SetTextColor(dc, st->theme->sub);
-            SetBkColor(dc, st->theme->bar);
-            return reinterpret_cast<LRESULT>(st->theme->brBar);
-        }
+    case WM_CTLCOLOREDIT: {
+        LRESULT r = 0;
+        if (st && st->theme &&
+            win::DialogCtlColor(m, w, *st->theme, &r))
+            return r;
         break;
-    case WM_CTLCOLOREDIT:
-        if (st) {
-            HDC dc = reinterpret_cast<HDC>(w);
-            SetTextColor(dc, st->theme->text);
-            SetBkColor(dc, st->theme->editBg);
-            return reinterpret_cast<LRESULT>(st->theme->brEdit);
-        }
-        break;
+    }
     default:
         break;
     }
@@ -284,6 +276,7 @@ bool RunPrompt(HWND owner, const Theme& theme, const std::wstring& title,
 
     ApplyDarkTitleBar(hwnd, theme.dark);
     AllowDarkForWindow(hwnd, theme.dark);
+    ApplyBackdrop(hwnd, CurrentBackdropKind(), theme.dark);  // 深色全客户区延伸；低版本静默降级
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(hwnd, SW_SHOW);
     if (st.edit) {

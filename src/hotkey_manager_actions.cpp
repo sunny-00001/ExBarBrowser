@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include "chord.h"
+#include "keymap.h"
 #include "str.h"
 
 std::wstring HotkeyManager::HeldModsText() const {
@@ -30,10 +31,18 @@ void HotkeyManager::SetStatus(const std::wstring& msg, bool error) {
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-// ---------------------------------------------------------------- 鼠标
+// ---------------------------------------------------------------- 分派
 
 void HotkeyManager::OnClick(int x, int y) {
     const POINT pt{x, y};
+
+    // 速查卡是覆盖层：任何一次点击先把它收掉。放在工具栏判定之前，
+    // 于是"点帮助按钮关卡、点别处也关卡"，不会出现卡还挂着却点了别的东西。
+    if (helpVisible_) {
+        helpVisible_ = false;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
 
     // 【顺序很要紧】先判"点到哪"，再决定要不要取消捕获/录制。
     // 反过来写（先无条件 CancelCapture）会出现两个错：点「取消改键」会立刻
@@ -84,7 +93,17 @@ void HotkeyManager::OnClick(int x, int y) {
         return;
     case 4:
         if (capturing_) CancelCapture();
-        ResetAll();
+        // 第 4 颗按钮按表变化：鼠标表 = 新增规则；序列表 = 还原全部序列；
+        // 组合键表 = 还原全部默认。以前序列表也落到 ResetAll（只重置组合键），
+        // 是"在序列页点还原、结果组合键全变了"的跨表误伤。
+        if (tableType_ == kTypeMouse) AddMouseRule();
+        else if (tableType_ == kTypeSeq) ResetAllSequences();
+        else ResetAll();
+        return;
+    case 5:
+        // 命令字段右端的 ⌄：弹当前视图的命令列表（不是改写命令 id）。
+        if (capturing_) CancelCapture();
+        ShowCommandDropdown();
         return;
     default:
         break;
@@ -92,10 +111,11 @@ void HotkeyManager::OnClick(int x, int y) {
 
     // 3) 左栏筛选项（表切换在工具栏的两颗开关上，见 OnTool）
     const int gi = HitGroup(x, y);
-    if (gi >= 0 && gi < static_cast<int>(groups_.size())) {
+    if (gi >= 0 && gi < static_cast<int>(visibleGroups_.size())) {
         if (recording_) StopRecording();
         if (capturing_) CancelCapture();
-        SetGroup(groups_[static_cast<size_t>(gi)].id);
+        // gi 是绘制序号，搜索收敛后要用 visibleGroups_ 映射回真正的组。
+        SetGroup(groups_[static_cast<size_t>(visibleGroups_[static_cast<size_t>(gi)])].id);
         return;
     }
 
@@ -203,6 +223,13 @@ void HotkeyManager::OnKeyDown(UINT vk) {
         return;
     }
 
+    // F1 = 速查卡（放在捕获/录制之后：那两个状态下 F1 是要被捕获的键）。
+    if (vk == VK_F1) {
+        helpVisible_ = !helpVisible_;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
     switch (vk) {
     case VK_UP:
         if (!view_.empty()) {
@@ -282,6 +309,12 @@ void HotkeyManager::OnKeyDown(UINT vk) {
         }
         break;
     case VK_ESCAPE:
+        // 速查卡开着时 Esc 只关卡，不顺手关窗/清搜索。
+        if (helpVisible_) {
+            helpVisible_ = false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
         // Esc 的语义分三层：捕获中 → 取消捕获；有搜索词 → 清搜索；
         // 都没有 → 关窗。一层到底会让"想清搜索"变成"窗口没了"。
         if (!query_.empty()) {
@@ -304,9 +337,19 @@ void HotkeyManager::OnKeyDown(UINT vk) {
 }
 
 void HotkeyManager::OnTool(int id) {
+    // 【先把"为什么不能点"说清楚】禁用态的按钮以前点下去什么都不做 ——
+    // 用户报的"点击后功能未响应"有一半就是这些灰按钮。现在禁用原因与
+    // 启用判定同源（ToolDisabledReason），点一下就在状态栏给出可行动的话。
+    const std::wstring reason = ToolDisabledReason(id);
+    if (!reason.empty()) {
+        MessageBeep(MB_ICONWARNING);
+        SetStatus(reason, true);
+        return;
+    }
     switch (id) {
     case kToolTabChord: SetTableType(kTypeChord); return;
     case kToolTabSeq: SetTableType(kTypeSeq); return;
+    case kToolTabMouse: SetTableType(kTypeMouse); return;
     case kToolEdit: BeginCapture(); return;
     case kToolClear: ClearSelected(); return;
     case kToolReset: ResetSelected(); return;
@@ -315,7 +358,33 @@ void HotkeyManager::OnTool(int id) {
     case kToolCopyId: CopySelectedIds(); return;
     case kToolExport: ExportToClipboard(); return;
     case kToolImport: ImportFromClipboard(); return;
-    case kToolPreset: OnPresetMenu(); return;
+    case kToolExportFile: ExportToFile(); return;
+    case kToolImportFile: ImportFromFile(); return;
+    case kToolSelectAll:
+        SelectAllVisible();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    case kToolClearSearch:
+        query_.clear();
+        SyncSearchBox();
+        Refilter();
+        Layout();
+        SetStatus(L"已清空搜索词，显示全部");
+        return;
+    case kToolSort: {
+        // 循环切到下一列；SetSort 自身只负责"设键 + 同步视图"，
+        // 同列反向交给表头点击（那里才需要反向手势）。
+        int k = static_cast<int>(sortKey_) + 1;
+        if (k > kSortStatus) k = kSortTitle;
+        SetSort(static_cast<SortKey>(k));
+        static const wchar_t* const kNames[] = {L"命令", L"键位", L"范围", L"状态"};
+        SetStatus(std::wstring(L"当前按「") + kNames[k] + L"」排序");
+        return;
+    }
+    case kToolHelp:
+        helpVisible_ = !helpVisible_;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
     default: break;
     }
 }
@@ -329,92 +398,4 @@ void HotkeyManager::OnTimer(UINT_PTR id) {
         resetArmed_ = false;
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
-}
-
-// ---------------------------------------------------------------- 录制
-
-void HotkeyManager::ClearSelected() {
-    const Row* row = Selected();
-    if (!row) {
-        SetStatus(L"先在列表里选一条命令", true);
-        return;
-    }
-    if (row->sequence) {
-        SetStatus(L"序列键不能在这里清除（改 data/keymap.json）", true);
-        return;
-    }
-    if (row->unbound) {
-        SetStatus(L"这一条已经解绑了", true);
-        return;
-    }
-    const std::wstring command = row->src.command;
-    const std::wstring setting = row->src.setting;
-    const std::wstring oldKey = row->custom ? row->src.key : std::wstring();
-    if (!router_->SetKeyForCommand(command, std::wstring())) {
-        SetStatus(L"清除失败：命令不可绑键", true);
-        return;
-    }
-    PushUndo({setting, oldKey, kHotkeyDisabled});
-    RebuildRows();
-    RebuildGroups();
-    Refilter();
-    Layout();
-    // 说清"清除"到底是什么：写的是解绑哨兵，不是删掉覆盖项 ——
-    // 所以它不会自己回落到默认键（那正是"清不掉"的老问题）。
-    SetStatus(L"已解绑：" + command + L"（「还原」可恢复默认键，Ctrl+Z 可撤销）");
-}
-
-void HotkeyManager::ResetSelected() {
-    const Row* row = Selected();
-    if (!row) {
-        SetStatus(L"先在列表里选一条命令", true);
-        return;
-    }
-    if (row->sequence) {
-        // 序列键没有"覆盖项"可删：它的默认值就在 keymap.json 的 sequences 里。
-        SetStatus(L"序列键没有自定义覆盖可还原", true);
-        return;
-    }
-    if (!row->custom && !row->unbound) {
-        // 本来就是默认值。说清楚，而不是让用户按了没反应、以为功能坏了。
-        SetStatus(L"这一条本来就是默认键位", true);
-        return;
-    }
-    const std::wstring command = row->src.command;
-    const std::wstring setting = row->src.setting;
-    const std::wstring oldKey = row->custom ? row->src.key : kHotkeyDisabled;
-    if (!router_->ResetKeyForCommand(command)) {
-        SetStatus(L"还原失败：命令不可绑键", true);
-        return;
-    }
-    // 还原也是"改动"：撤销要能回到还原之前那个自定义键。
-    PushUndo({setting, oldKey, std::wstring()});
-    RebuildRows();
-    RebuildGroups();
-    Refilter();
-    Layout();
-    SetStatus(L"已还原默认：" + command + L"（Ctrl+Z 可撤销）");
-}
-
-void HotkeyManager::ResetAll() {
-    // 两步确认，不用 MessageBox：系统消息框在深色主题下是一块刺眼的浅色窗，
-    // 而且它是**模态**的 —— 为了一次确认把整个面板卡住不值得。
-    // 第一步把按钮文案改掉，3 秒内没有第二步就自动退回（OnTimer）。
-    if (!resetArmed_) {
-        resetArmed_ = true;
-        SetTimer(hwnd_, kTimerReset, 3000, nullptr);
-        SetStatus(L"再点一次「还原全部」= 清空所有自定义键位（3 秒后取消）", true);
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return;
-    }
-    KillTimer(hwnd_, kTimerReset);
-    resetArmed_ = false;
-    router_->ResetDefaults();
-    undo_.clear();   // 全量还原之后旧撤销步已无意义（它们指向的覆盖项都没了）
-    redo_.clear();
-    RebuildRows();
-    RebuildGroups();
-    Refilter();
-    Layout();
-    SetStatus(L"已还原全部默认键位");
 }

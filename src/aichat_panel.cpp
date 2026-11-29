@@ -467,8 +467,7 @@ void Panel::OnHostPaint() {
 
     RECT rc{};
     GetClientRect(host_, &rc);
-    // 画了就留一行日志：占位页"看起来空白"时，第一个要回答的问题就是
-    // "它到底被调过没有"。尺寸为 0（面板收起）时不打，避免刷屏。
+    // 画了就留一行日志：占位页"看起来空白"时先回答"它到底被调过没有"。
     if (rc.right > 0 && rc.bottom > 0) {
         LogDbg(L"[aiui] OnHostPaint %dx%d ready=%d err=%s",
                static_cast<int>(rc.right), static_cast<int>(rc.bottom),
@@ -490,19 +489,20 @@ void Panel::OnHostPaint() {
     // 一块没有边界的白区，用户只能靠"文件区变窄了"去推断，而那个推断
     // 很容易被当成窗口自己变了。
     //
-    // 取"主背景压暗一档"的做法：与文件区有明确色差，又不至于像另一个程序。
-    // 用 MixColor 从 bg 往 text 方向混 8%，保持同一色系（浅色 → 极浅灰，
-    // 深色 → 稍亮），跨主题都成立，且不新增颜色令牌。
-    const COLORREF base = theme_ ? theme_->bg : RGB(32, 32, 32);
-    const COLORREF ink = theme_ ? theme_->text : RGB(240, 240, 240);
+    // 取"主背景压暗一档"：与文件区有明确色差，又不至于像另一个程序。用 MixColor
+    // 从 bg 往 text 方向混 8%（浅色→极浅灰，深色→稍亮），跨主题成立且不新增令牌。
+    // theme_ 由 Create 注入（app.cpp 传的是 &theme_，永不为空），SyncTheme 也先判空。
+    // 真为空时只结束这次绘制、不画 —— 以前这里给每个颜色都配了一个 RGB 兜底
+    // （#202020/#F0F0F0/#C8C8C8/#787878），那等于在面板里塞了**第二套深色调色板**：
+    // 浅色主题下万一走到这一支，就是一块深色板子。
+    if (!theme_) { EndPaint(host_, &ps); return; }
+    const COLORREF base = theme_->bg;
+    const COLORREF ink = theme_->text;
     const COLORREF bg = ui::MixColor(ink, base, 8);
     // 用 ui::EnsureContrast（现有唯一实现）：它按对比度比值校正，而不是靠
     // "主题应该把两个值配好"这种假设。浅色主题下白底白字就是这么来的。
-    const COLORREF fg = ui::EnsureContrast(
-        theme_ ? theme_->text : RGB(200, 200, 200),
-        bg,
-        4.5);
-    const HFONT font = theme_ ? theme_->font : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    const COLORREF fg = ui::EnsureContrast(theme_->text, bg, 4.5);
+    const HFONT font = theme_->font;
 
     ui::FillRectColor(dc, rc, bg);
 
@@ -527,13 +527,13 @@ void Panel::OnHostPaint() {
         ui::FillRectColor(dc, bar, barBg);
         // 下缘一条细线，把标题条和内容分开（与栏之间的 separator 同一手法）。
         const RECT barLine{rc.left, rc.top + barH - 1, rc.right, rc.top + barH};
-        ui::FillRectColor(dc, barLine, theme_ ? theme_->line : RGB(120, 120, 120));
+        ui::FillRectColor(dc, barLine, theme_->line);
 
         RECT tr = bar;
         tr.left += 12;
         tr.right -= 12;
         const COLORREF barFg = ui::EnsureContrast(
-            theme_ ? theme_->text : RGB(240, 240, 240), barBg, 4.5);
+            theme_->text, barBg, 4.5);
         ui::DrawTextRow(dc, font, L"AI 助手", tr, barFg,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
@@ -658,7 +658,7 @@ void Panel::OnHostPaint() {
     // 用描边矩形而不是实心块 —— 面板很窄，实心按钮在浅色主题下像一块补丁。
     RECT btn{};
     if (RetryButtonRect(&btn)) {
-        ui::FrameRectColor(dc, btn, ui::MixColor(fg, bg, 70));
+        ui::FrameRoundColor(dc, btn, theme_->radiusBtn(), ui::MixColor(fg, bg, 70));
         RECT tr2 = btn;
         ui::DrawTextRow(dc, font, L"重试", tr2, fg,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);

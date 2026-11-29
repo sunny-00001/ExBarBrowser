@@ -37,6 +37,8 @@ private:
 
     std::wstring path_;
     std::wstring display_;
+    // 被放弃的最深分支的**完整路径**（不是最后一级的名字）。向上导航时留下，
+    // 点 ghost 段可原路返回；Rebuild 按当前路径的前缀数 append 多段 ghost。
     std::wstring ghostPath_;
     std::vector<CrumbPart> parts_;
 };

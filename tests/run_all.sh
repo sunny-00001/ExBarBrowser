@@ -73,8 +73,19 @@ LIBS="-static -static-libstdc++ -static-libgcc \
 #   ③ .gitignore 已排除，不会污染 git。
 # 高并发会话用 EXBAR_TEST_OUT 在工程内各自指定子目录做隔离（仍是工程内路径）。
 OUT="${EXBAR_TEST_OUT:-$ROOT/tmp_tests}"
+# 【必须绝对化】下方 keymap_test 等会在 tests/ 子目录里运行（源码用 L"../data/"），
+# 若 OUT 是相对路径，cd 之后 `> "$OUT/xxx.run.log"` 会指到 tests/tmp_xxx/ 而不存在，
+# 于是测试 exe 根本没跑、日志空、被误报成"运行失败"——判据从未真正执行。
+case "$OUT" in
+    /*) ;;
+    *)  OUT="$ROOT/$OUT" ;;
+esac
 OBJDIR="$OUT/obj"                       # 测试专属中间目录，与主构建 obj/ 物理隔离
 mkdir -p "$OUT"
+# 【导出给被测进程】有些测试要落一份临时文件（如 mouse_rules_test 的 Save→Load 往返）。
+# 它们以前写相对路径 = 落在工程根，每次跑完 `git status` 多一个未跟踪文件。
+# 导出绝对路径后，产物一律进本会话的 $OUT，与日志同处一地、随目录一起被回收。
+export EXBAR_TEST_OUT="$OUT"
 
 # ---- 会话锁：同一时刻只允许一个会话跑这套测试 ----
 #

@@ -32,6 +32,14 @@ int main() {
     Check(viewmode::ModeIndexFor(FVM_CONTENT, 48) == 7, "内容档反查");
     Check(viewmode::ModeIndexFor(9999, 48) == -1, "未知 FVM 返回 -1");
 
+    // 【回归】shell 把 FVM_THUMBNAIL 回读成 FVM_ICON（实测 set 5/256 -> 1/256）：
+    // 两者是同一个"图标网格"族，只能靠像素区分。严格按 fvm 相等匹配会把
+    // 256px 的超大图标判成表里唯一的 FVM_ICON 档（下标 3 = 16px 小图标），
+    // 于是视图菜单打勾错位、"跟随系统默认"的目录被自绘层画成 16px。
+    Check(viewmode::ModeIndexFor(FVM_ICON, 256) == 0, "shell 回读 FVM_ICON+256 仍是超大图标");
+    Check(viewmode::ModeIndexFor(FVM_ICON, 96) == 1, "shell 回读 FVM_ICON+96 仍是大图标");
+    Check(viewmode::ModeIndexFor(FVM_ICON, 16) == 3, "FVM_ICON+16 仍是小图标");
+
     std::printf(g_fail ? "有失败（失败 %d 项）\n" : "全部通过\n", g_fail);
     return g_fail ? 1 : 0;
 }

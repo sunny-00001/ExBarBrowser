@@ -60,7 +60,7 @@ std::vector<CommandDef> UserCommandRows() {
     {CmdId::TabNext, L"tab.next", L"Tab", L"标签栏", L"下一个标签", true, Effects{0, 0, 0, 0, 0, Scope::App}, kNoArgs, true, false, Requirements{Req::HasTabs, Req::HasMultipleTabs}, nullptr, "activeTab=$changed"},
     {CmdId::TabPrev, L"tab.prev", L"Tab", L"标签栏", L"上一个标签", true, Effects{0, 0, 0, 0, 0, Scope::App}, kNoArgs, true, false, Requirements{Req::HasTabs, Req::HasMultipleTabs}, nullptr, "activeTab=$changed"},
     // 单窗口模型下没有"合并 explorer 标签"这回事，保留在目录里只为让 keymap 不静默丢键。
-    {CmdId::TabMergeAll, L"tab.merge", L"Tab", L"标签栏", L"合并所有窗口标签（不适用）", false, Effects{0, 0, 0, 0, 0, Scope::App}, kNoArgs, false, false},
+    {CmdId::TabMergeAll, L"tab.merge", L"Tab", L"标签栏", L"合并所有窗口标签（未实现：单窗口模型无此概念，keymap 引用保留避免静默丢键）", false, Effects{0, 0, 0, 0, 0, Scope::App}, kNoArgs, false, false},
     // ---- Go ----
     {CmdId::GoHome, L"go.home", L"Go", L"导航栏", L"回到主文件夹", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, kNoArgs, true, false, Requirements{}, nullptr, nullptr, kExemptAsyncNav},
     {CmdId::GoDesktop, L"go.desktop", L"Go", L"导航栏", L"桌面", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, kNoArgs, true, false, Requirements{}, nullptr, nullptr, kExemptAsyncNav},
@@ -79,6 +79,9 @@ std::vector<CommandDef> UserCommandRows() {
     {CmdId::NavRefresh, L"nav.refresh", L"Nav", L"导航栏", L"刷新", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, kNoArgs, true, false, Requirements{Req::HasTabs}, nullptr, "activePath=$unchanged"},
     {CmdId::NavHome, L"nav.home", L"Nav", L"导航栏", L"回到主文件夹", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, kNoArgs, true, false, Requirements{}, nullptr, nullptr, kExemptAsyncNav},
     {CmdId::NavViewMenu, L"nav.viewmenu", L"Nav", L"导航栏", L"视图菜单", true, Effects{0, 0, 0, 1, 0, Scope::App}, kNoArgs, false, false},
+    // 任意路径导航：fs.open 的"必须真实存在"判据挡住 ::{GUID} 命名空间项，
+    // 这条补上机器侧缺口（地址栏/导航树/书签那六处人侧入口的等价物）。
+    {CmdId::NavGo, L"nav.go", L"Nav", L"导航栏", L"导航到路径", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"要导航到的 shell 路径，含 ::{GUID} 命名空间项\"}},\"required\":[\"path\"],\"additionalProperties\":false}", true, false, Requirements{}, nullptr, nullptr, kExemptAsyncNav},
     // ---- Path ----
     {CmdId::PathCopy, L"path.copy", L"Path", L"导航栏", L"复制完整路径", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, kNoArgs, false, true, Requirements{Req::HasSelection}},
     {CmdId::PathCopyName, L"path.copy.name", L"Path", L"导航栏", L"复制文件名", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, kNoArgs, false, true, Requirements{Req::HasSelection}},
@@ -186,7 +189,20 @@ std::vector<CommandDef> UserCommandRows() {
     // openWorld=1：菜单里能启动外部程序（打开方式/压缩/…）。
     {CmdId::FileContextMenu, L"file.context.menu", L"File", L"文件操作", L"上下文菜单（Shift+F10）", true, Effects{0, 0, 0, 1, 0, Scope::CurrentTab}, kNoArgs, false, false, Requirements{}, nullptr, nullptr, kExemptNoReadback},
     // ---- View ----
-    {CmdId::ViewMode, L"view.mode", L"View", L"文件视图", L"视图模式", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, "{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":7,\"description\":\"0=超大图标 1=大图标 2=中图标 3=小图标 4=列表 5=详细信息 6=平铺 7=内容\"}},\"required\":[\"preset\"],\"additionalProperties\":false}", true, false, Requirements{}, nullptr, "viewMode=$arg:preset"},
+    {CmdId::ViewMode, L"view.mode", L"View", L"文件视图", L"视图模式（记住当前目录）", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, "{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":7,\"description\":\"0=超大图标 1=大图标 2=中图标 3=小图标 4=列表 5=详细信息 6=平铺 7=内容\"}},\"required\":[\"preset\"],\"additionalProperties\":false}", true, false, Requirements{}, nullptr, "viewMode=$arg:preset"},
+    // P1/P2：视图模式策略的机器入口。"记住此目录"写覆盖表（作用于该目录及子目录），
+    // "清除"移除该规则，"应用到所有"只把当前档位设为全局默认（已有覆盖仍生效）。
+    {CmdId::ViewModeRemember, L"view.mode.remember", L"View", L"文件视图", L"记住此目录的视图", true,
+     Effects{0, 0, 1, 0, 0, Scope::CurrentTab},
+     "{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":7,\"description\":\"要记住的档位；省略=当前实际档位\"}},\"additionalProperties\":false}",
+     true, false, Requirements{}, nullptr, nullptr,
+     "覆盖表按 path/mode 逐项写入，快照只给条数与摘要串；断言左值无法表达'这条路径的值'，故声明豁免"},
+    {CmdId::ViewModeForget, L"view.mode.forget", L"View", L"文件视图", L"清除此目录的视图记忆", true,
+     Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, kNoArgs, true, false, Requirements{}, nullptr, nullptr,
+     "覆盖表按 path 逐项删除，快照只给条数与摘要串；断言左值无法表达'这条路径已删'，故声明豁免"},
+    {CmdId::ViewModeApplyAll, L"view.mode.apply.all", L"View", L"文件视图", L"设为全局默认视图（已记住的目录除外）", true,
+     Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, kNoArgs, true, false, Requirements{}, nullptr, nullptr,
+     "把当前实际档位写为全局默认；当前档位不是入参，断言语言无法引用，故声明豁免"},
     {CmdId::ViewSort, L"view.sort", L"View", L"文件视图", L"排序方式", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, "{\"type\":\"object\",\"properties\":{\"by\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":3,\"description\":\"0=名称 1=日期 2=类型 3=大小\"}},\"required\":[\"by\"],\"additionalProperties\":false}", true, false, Requirements{}, nullptr, "sortMode=$arg:by"},
     {CmdId::ViewGroup, L"view.group", L"View", L"文件视图", L"分组方式", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, "{\"type\":\"object\",\"properties\":{\"by\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":3,\"description\":\"0=不分组 1=类型 2=日期 3=大小\"}},\"required\":[\"by\"],\"additionalProperties\":false}", true, false, Requirements{}, nullptr, "groupBy=$arg:by"},
     // P3-4：放开到任意 PROPERTYKEY。与 0..3 档位并存，不互相推导 ——
@@ -216,7 +232,7 @@ std::vector<CommandDef> UserCommandRows() {
     {CmdId::ViewZoom, L"view.zoom", L"View", L"文件视图", L"缩放图标", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, "{\"type\":\"object\",\"properties\":{\"delta\":{\"type\":\"integer\",\"minimum\":-8,\"maximum\":8,\"description\":\"滚轮步数：正=放大，负=缩小\"}},\"required\":[\"delta\"],\"additionalProperties\":false}", false, false},
     {CmdId::ViewZoomSet, L"view.zoom.set", L"View", L"文件视图", L"设置图标大小", true, Effects{0, 0, 1, 0, 0, Scope::CurrentTab}, "{\"type\":\"object\",\"properties\":{\"iconPx\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":256,\"description\":\"图标像素\"}},\"required\":[\"iconPx\"],\"additionalProperties\":false}", false, false},
     {CmdId::ViewZoomChoose, L"view.zoom.choose", L"View", L"文件视图", L"图标大小", true, Effects{0, 0, 1, 0, 0, Scope::App}, kNoArgs, false, false, Requirements{}, nullptr, nullptr, kExemptNoReadback},
-    {CmdId::ToggleCheckboxes, L"view.toggle.checkboxes", L"View", L"文件视图", L"复选框", false, Effects{0, 0, 0, 0, 0, Scope::CurrentTab}, kNoArgs, false, false},
+    {CmdId::ToggleCheckboxes, L"view.toggle.checkboxes", L"View", L"文件视图", L"复选框（未实现：DefView 无对应开关，本宿主不自绘视图）", false, Effects{0, 0, 0, 0, 0, Scope::CurrentTab}, kNoArgs, false, false},
     {CmdId::ViewNext, L"view.next", L"View", L"文件视图", L"下一个视图模式", true, Effects{0, 0, 0, 0, 0, Scope::CurrentTab}, kNoArgs, true, false, Requirements{}, nullptr, "viewMode=$changed"},
     {CmdId::ViewPrev, L"view.prev", L"View", L"文件视图", L"上一个视图模式", true, Effects{0, 0, 0, 0, 0, Scope::CurrentTab}, kNoArgs, true, false, Requirements{}, nullptr, "viewMode=$changed"},
     {CmdId::ViewToggleDualPane, L"view.dualpane.toggle", L"View", L"文件视图", L"切换双栏", true, Effects{0, 0, 1, 0, 0, Scope::App}, kNoArgs, false, false},
@@ -268,6 +284,7 @@ std::vector<CommandDef> UserCommandRows() {
     // 键位改绑：热键管理器窗口的机器等价（2026-11-26 独立复审 A4）。
     // key 用 chord::Format 的写法（如 Ctrl+Shift+A / Alt+D）；空串在 hotkey.set
     // 里被 schema 拒绝 —— 「解绑」用 hotkey.clear，两个意图不混在一个参数里。
+    // 落点是 data/keymap.json 里那条的 key 字段（键位只有这一份真相）。
     {CmdId::HotkeySet, L"hotkey.set", L"Window", L"键位", L"把命令绑到组合键", true, Effects{0, 0, 1, 0, 0, Scope::App},
      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1,\"description\":\"命令名（点分主名或 legacy 名）\"},\"key\":{\"type\":\"string\",\"minLength\":1,\"description\":\"组合键，如 Ctrl+Shift+A\"}},\"required\":[\"command\",\"key\"],\"additionalProperties\":false}",
      true, false, Requirements{}, nullptr, "hotkeyOverrides=$changed"},
@@ -277,24 +294,30 @@ std::vector<CommandDef> UserCommandRows() {
     {CmdId::HotkeyReset, L"hotkey.reset", L"Window", L"键位", L"还原全部默认键位", true, Effects{0, 0, 1, 0, 0, Scope::App}, kNoArgs,
      // 【断言方向】$unchanged 的语义是"执行前后该字段**相同**"（见 ai_api_json.cpp
      // 的 hotkeyOverrides 回读面注释）。而 hotkey.reset 的实现是
-     // input_.ResetDefaults() —— **清全部覆盖**（app_commands_misc.cpp）：
-     // 有覆盖时覆盖表从"有内容"变成"空"，字段必然变化。
+     // input_.ResetDefaults() —— **把全部 key 恢复成出厂值**（app_commands_misc.cpp）：
+     // 有自定义键时 keymap.json 的内容必然变化。
      // 写 $unchanged 等于断言"这个命令不该改任何东西"，与它自己的语义相反 ——
      // AI 通道调用它时断言必然不成立。
      true, false, Requirements{}, nullptr, "hotkeyOverrides=$changed"},
-    // 键位方案预设。list 是只读查询（走 kExemptNoReadback：方案列表不在
-    // StateSnapshot 里，但"读得到东西"由 schema 保证）；apply 会改覆盖表，
-    // 断言与 hotkey.set 同口径。
-    //
-    // 【preset 用 id 而不是下标】下标会随文件增删而错位，写错一个数字就是
-    // "套用了别的方案"—— 那种错用户很难发现（键位确实变了，只是变的不是他点的那个）。
-    {CmdId::HotkeyPresetList, L"hotkey.preset.list", L"Window", L"键位", L"列出可用的键位方案", true,
-     Effects{1, 0, 1, 0, 0, Scope::App}, kNoArgs, true, false, Requirements{}, nullptr, nullptr,
-     kExemptNoReadback},
-    {CmdId::HotkeyPresetApply, L"hotkey.preset.apply", L"Window", L"键位", L"套用一套键位方案", true,
-     Effects{0, 0, 1, 0, 0, Scope::App},
-     "{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\",\"minLength\":1,\"description\":\"方案 id（default / explorer / tc / dopus / vim），用 hotkey.preset.list 查\"}},\"required\":[\"preset\"],\"additionalProperties\":false}",
-     true, false, Requirements{}, nullptr, "hotkeyOverrides=$changed"},
+    // ---- 键位表编辑能力（2026-11-28）----
+    // 以下五条补的是机器侧入口：快捷键管理器窗口早就能做这些事（且带撤销栈/批量），
+    // 但 AI/命令面板没有名字可调用。handler 与窗口共用 InputRouter 的唯一落盘实现。
+    // 回读面没有序列/鼠标规则的快照字段，故一律显式豁免，不写假断言。
+    {CmdId::HotkeyResetOne, L"hotkey.reset.one", L"Window", L"键位", L"单项还原默认键位", true, Effects{0, 0, 1, 0, 0, Scope::App},
+     "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1,\"description\":\"命令名（点分主名或 legacy 名）\"}},\"required\":[\"command\"],\"additionalProperties\":false}",
+     true, false, Requirements{}, nullptr, nullptr, kExemptLegalNoChange},
+    {CmdId::SeqSet, L"seq.set", L"Window", L"键位", L"设置序列键", true, Effects{0, 0, 1, 0, 0, Scope::App},
+     "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1,\"description\":\"命令名\"},\"seq\":{\"type\":\"string\",\"minLength\":1,\"description\":\"序列文本，如 q w\"}},\"required\":[\"command\",\"seq\"],\"additionalProperties\":false}",
+     true, false, Requirements{}, nullptr, nullptr, kExemptNoReadback},
+    {CmdId::SeqRemove, L"seq.remove", L"Window", L"键位", L"删除序列键", true, Effects{0, 0, 1, 0, 0, Scope::App},
+     "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1,\"description\":\"命令名\"}},\"required\":[\"command\"],\"additionalProperties\":false}",
+     true, false, Requirements{}, nullptr, nullptr, kExemptLegalNoChange},
+    {CmdId::MouseRuleSet, L"mouse.rule.set", L"Window", L"键位", L"新增或替换鼠标规则", true, Effects{0, 0, 1, 0, 0, Scope::App},
+     "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"目标区（mouse.json 的 target id）\"},\"button\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"键（0=左 1=右 2=中 3=X1 4=X2）\"},\"trigger\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"触发（0=单击 1=双击 2=按下 3=滚轮）\"},\"mods\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":7,\"description\":\"修饰键位：1=Ctrl 2=Shift 4=Alt\"},\"command\":{\"type\":\"string\",\"minLength\":1,\"description\":\"要执行的命令名\"}},\"required\":[\"target\",\"button\",\"trigger\",\"mods\",\"command\"],\"additionalProperties\":false}",
+     true, false, Requirements{}, nullptr, nullptr, kExemptNoReadback},
+    {CmdId::MouseRuleRemove, L"mouse.rule.remove", L"Window", L"键位", L"删除鼠标规则", true, Effects{0, 0, 1, 0, 0, Scope::App},
+     "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"integer\",\"minimum\":0},\"button\":{\"type\":\"integer\",\"minimum\":0},\"trigger\":{\"type\":\"integer\",\"minimum\":0},\"mods\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":7}},\"required\":[\"target\",\"button\",\"trigger\",\"mods\"],\"additionalProperties\":false}",
+     true, false, Requirements{}, nullptr, nullptr, kExemptLegalNoChange},
     // 弹层入口命令化（2026-11-26 独立复审 B1/A5）："打开一个弹层"也是动作，
     // 也要有机器等价。弹层内的选中本来就走总线（file.undo.to / file.redo），
     // 这里补"把它打开"这一步。openWorld=0（不出进程）；无自断言（弹出与否
@@ -308,8 +331,8 @@ std::vector<CommandDef> UserCommandRows() {
     // ---- External ----
     {CmdId::OpenTerminal, L"ext.terminal", L"External", L"导航栏", L"在此打开终端", true, Effects{0, 0, 0, 1, 0, Scope::System}, kNoArgs, true, false, Requirements{}, nullptr, nullptr, kExemptNoReadback},
     {CmdId::OpenTerminalAdmin, L"ext.terminal.admin", L"External", L"导航栏", L"管理员终端", true, Effects{0, 1, 0, 1, 0, Scope::System}, kNoArgs, true, false, Requirements{}, nullptr, nullptr, kExemptNoReadback},
-    {CmdId::RunCommand, L"ext.run", L"External", L"全局", L"运行命令", false, Effects{0, 1, 0, 1, 0, Scope::System}, kNoArgs, false, false},
-    {CmdId::SendKeys, L"ext.sendkeys", L"External", L"全局", L"发送按键", false, Effects{0, 1, 0, 1, 0, Scope::System}, kNoArgs, false, false},
+    {CmdId::RunCommand, L"ext.run", L"External", L"全局", L"运行命令（未实现：任意命令执行需开进程，超出本宿主授权面）", false, Effects{0, 1, 0, 1, 0, Scope::System}, kNoArgs, false, false},
+    {CmdId::SendKeys, L"ext.sendkeys", L"External", L"全局", L"发送按键（未实现：全局输入注入违反零容忍输入纪律，本宿主不提供）", false, Effects{0, 1, 0, 1, 0, Scope::System}, kNoArgs, false, false},
     // ---- Bookmark ----
     {CmdId::BmkAddCurrent, L"bmk.add.current", L"Bookmark", L"书签栏", L"收藏当前目录", true, Effects{0, 0, 0, 0, 1, Scope::App}, kNoArgs, true, false, Requirements{}, "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"新条目 id\"}},\"required\":[\"id\"],\"additionalProperties\":false}", "bookmarkTotalCount=$changed"},
     {CmdId::BmkShowBar, L"bmk.show", L"Bookmark", L"书签栏", L"显示书签栏", true, Effects{0, 0, 1, 0, 0, Scope::App}, kNoArgs, true, false, Requirements{}, nullptr, "bookmarkBarVisible=true"},
@@ -344,6 +367,10 @@ std::vector<CommandDef> UserCommandRows() {
     // bmk.list 是**读**：其余 bmk.* 要的 id 由它给出。没有它，
     // AI 拿到"删除书签"却无从知道有哪些 id —— 命令表就是断的。
     {CmdId::BmkList, L"bmk.list", L"Bookmark", L"书签栏", L"列出书签", true, Effects{1, 0, 1, 0, 0, Scope::App}, "{\"type\":\"object\",\"properties\":{\"parentId\":{\"type\":\"string\",\"description\":\"只列该分类下；省略=整棵树\"}},\"additionalProperties\":false}", true, false, Requirements{}, "{\"type\":\"object\",\"properties\":{\"entries\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"isFolder\":{\"type\":\"boolean\"},\"parentId\":{\"type\":\"string\"}},\"required\":[\"id\",\"name\",\"isFolder\"]}}}}", "bookmarkTotalCount=$unchanged"},
+    // B1（2026-11-28）：分类的「打开全部（N 项）」人侧走菜单，AI 侧只能 bmk.list
+    // + 循环逐条 fs.open.tab。补一条把"整组意图"命名，handler 复用同一函数。
+    // 打开标签是异步导航（fs.open.tab 同款），断言用同款豁免；返回实际打开数。
+    {CmdId::BmkOpenAll, L"bmk.open.all", L"Bookmark", L"书签栏", L"打开分类内全部书签", true, kEffectOpenTab, "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1,\"description\":\"分类 id\"},\"background\":{\"type\":\"boolean\",\"description\":\"true=建标签但不激活（默认 false）\"}},\"required\":[\"id\"],\"additionalProperties\":false}", true, false, Requirements{}, "{\"type\":\"object\",\"properties\":{\"opened\":{\"type\":\"integer\",\"description\":\"实际打开的标签数\"}},\"required\":[\"opened\"]}", nullptr, kExemptAsyncNav},
     // ---- 设置域 ----
     // config.list 是「能枚举」的落地：AI 先问有哪些项，再按 key 读/写，
     // 全程不依赖界面文案或坐标。

@@ -67,6 +67,7 @@ using id::kTabViewClass;
 using id::kTabStripClass;
 using id::kNavBarClass;
 using id::kStatusBarClass;
+using id::kCustomFileListClass;
 
 // 子窗口 -> 主窗口的自定义消息（避免跨文件依赖 App 头）
 //
@@ -146,11 +147,23 @@ enum : UINT {
     // lParam = 鼠标屏幕坐标（MAKEPOINT），wParam 不用。
     WM_APP_NAV_BLANK_MENU = WM_APP + 55,
 
-    // 文件视图自动刷新（M7）：shell 变更通知从 NavPane 的宿主窗口回投到主窗口。
-    // 【为什么投消息而不是 NavPane 直接调 App】依赖方向是 app → nav_pane，
-    // 下层不能反向 include 上层；投消息让 App 自己决定何时刷哪个窗格。
-    // App 侧用 300ms 合并定时器去抖：批量文件操作会连发几十条通知，只刷一次。
-    WM_APP_VIEW_AUTO_REFRESH = WM_APP + 56,
+    // 导航窗格**节点**右键：与空白区同一套"延后显示"手法（NSTC 回调栈里不能弹
+    // 模态弹层），lParam = 鼠标屏幕坐标；目标节点的路径由 NavPane 在投递前记进
+    // pendingMenuPath_（字符串无法随 PostMessage 传递）。
+    WM_APP_NAV_NODE_MENU = WM_APP + 57,
+
+    // 押后的主题重建（App::RebuildOneDeferredThemePane）。
+    //
+    // 【为什么必须押后】切深浅色要给每个 ShellView 重建 IExplorerBrowser（进程级
+    // 深浅色只对新建的视图生效），单个实测 0.9~1.4s。这些重建全跑在
+    // App::ApplyTheme 的同一帧里时，绘制队列被一次次长任务打断 —— 用户看到的就是
+    // "栏位先变、文件区一块一块跟着变"，多标签时整段好几秒。自绘文件列表盖住
+    // shell 时这些重建根本看不见（换肤的可见部分只有我们自己的窗口），所以先把
+    // 可见层一次换完，再一条消息补一个窗格。
+    WM_APP_THEME_REBUILD = WM_APP + 58,
+    // WM_APP + 56 曾用于文件视图自动刷新（M7），已移除：
+    // IShellView 自行响应 shell 通知做增量更新，宿主 Refresh() 会重建列表
+    // 控件并丢失滚动位置。枚举值留空，不复用（跨版本消息兼容性）。
 };
 
 // 鼠标事件汇入 InputRouter（组件 -> App）。返回 true = 规则已接管，组件跳过默认行为。
@@ -294,4 +307,174 @@ inline void ApplyDarkTitleBar(HWND h, bool dark) {
     BOOL on = dark ? TRUE : FALSE;
     if (FAILED(DwmSetWindowAttribute(h, 20, &on, sizeof(on))))
         DwmSetWindowAttribute(h, 19, &on, sizeof(on));
+}
+
+// 【已退休：框延伸的条带几何】2026-11-29 定案改为"全客户区延伸"后，
+// 顶部/底部/左侧三条带不再需要：ApplyBackdrop 直接取 GetClientRect 的高度
+// 作 cyTopHeight。历史探针结论留在 docs/WINDOW-BACKDROP-2026-11-29.md。
+
+// 【材质只剩一条路：框延伸】自绘栏位要决定"填什么底"，判据在这里收口：
+//
+//  ① 框延伸（DwmExtendFrameIntoClientArea）：延伸区的客户区像素是**遮罩**
+//     而不是颜色 —— 实测 result = min(255, 材质 + 内容)（逐通道，加法饱和）。
+//     ⇒ 只能让**比材质更亮**的内容看见：深色主题成立（白字压 84 底），
+//     浅色主题不成立（深色文字被洗成材质色而消失）—— 平台层限制。
+//  ② DirectComposition 宿主材质（host_backdrop.cpp）：把 HostBackdropBrush
+//     挂成窗口的 DC root。**它只对非客户区（标题栏）有用** —— 客户区读不到
+//     材质。实测（probe_layered.cpp，屏幕 BitBlt）：客户区任何时刻都是纯白
+//     255（挂 DC root / 挂子 visual / 激活后重采，三种一样），标题栏稳定 243
+//     （浅色云母）。原因是**合成 visual 树在 DC 内容层之下**，而 GDI 窗口的
+//     DC 内容层整片不透明：未绘制的像素是白、不是透明（子窗口同理）。
+//     ⇒ "不填底就能透材质"不成立。
+//
+// 【③ 自绘材质已删除】曾用 backdrop_paint.cpp 取壁纸 -> 缩略 -> 叠锚色，
+// 在浅色主题下"自己画一份近似材质"。它已整条下线，两个理由：
+//   · 观感上限低：不随窗口位置变化、不采样身后窗口、换壁纸要等重建，
+//     本质是"壁纸纹理 + 一个锚色"，与真 DWM 材质并列时看得出两回事；
+//   · 浅色下它只能做到 243 附近的几个色阶起伏（动态范围 12 级），
+//     用户实际感受就是"开了跟没开差不多"。
+// ⇒ 现在**材质只在深色主题下存在**，浅色主题一律不启用（判据在
+//   theme.cpp 的 BackdropVisible）。这也是"深色亚克力做成可选开关"的前提：
+//   开关一旦只影响深色，就不存在"浅色下开了没反应"的误解。
+//
+// 实现见 host_backdrop.cpp（进程级计数：多窗口时一个 Detach 不该把另一个
+// 窗口的材质判成没挂上）。
+bool HostBackdropActive();
+
+// Win11 材质（只剩亚克力）的唯一收口。DWMWA_SYSTEMBACKDROP_TYPE = 38，
+// 22000+ 才支持：属性号不被识别时 DwmSetWindowAttribute 返回失败，这里静默
+// 降级为"无材质"，与工程里其它取不到系统能力时的处理口径一致。
+//
+// 【为什么只剩一档】云母（mica）与云母（浓）（micaalt）先后下线，理由不同：
+//   · micaalt = DWMSBT_TABBEDWINDOW，被 DWM 在普通 WS_OVERLAPPEDWINDOW 上
+//     退化成 MAINWINDOW，与 mica 逐字节同色（docs §13.1）；
+//   · mica 是"深色下另一个可选材质"，但产品决定材质只保留亚克力这一种观感，
+//     并把"要不要"做成布尔开关（config.h 的 acrylicBackdrop）。
+// 于是 ApplyBackdrop 只处理 kAcrylic；kNone 走 DWMSBT_NONE。
+//
+// 【材质的明暗由属性 20 决定，不在这里算】实测（本机 Win11 26H2 / build 26300，
+// 系统本身是浅色模式 AppsUseLightTheme=1），同一窗口改属性后抓屏读回：
+//   attr20=1 + Acrylic -> 栏位底色 (84,84,84)    半透明混合，偏亮
+//   attr20=0 + Acrylic -> 栏位底色 (211,211,211)
+// 属性 20 = DWMWA_USE_IMMERSIVE_DARK_MODE，由上面的 ApplyDarkTitleBar 设置。
+// 【Acrylic 偏亮是它的本质，不是 bug】Acrylic 要采样**身后内容**做模糊混合，
+// 身后越亮材质越亮。所以深色主题 + Acrylic 时白字压在 ~84 的浅灰底上，
+// 对比度只有 3:1 左右（实测），字发灰 —— 这也是它必须是个**可选开关**、
+// 而不是默认开启的原因（出厂 false）。
+//
+// 【高对比度】系统要求不透明，且半透明材质会把高对比度文字压到不可读，
+// 所以显式关掉（不能只等系统兜底）。
+enum class BackdropKind {
+    kNone,
+    kAcrylic,  // DWMSBT_TRANSIENTWINDOW（唯一的材质档）
+};
+
+// 【历史标识，只为读老配置】settings.json 曾经用字符串 backdropMode 存档位。
+// 现在字段是布尔 acrylicBackdrop，这四个常量只在 config_io 的迁移分支里用来
+// 认老值；产品里已经没有"档位"这个概念了。别在新代码里引用它们。
+namespace backdropmode {
+inline constexpr const wchar_t* kOff = L"off";
+inline constexpr const wchar_t* kAcrylic = L"acrylic";   // 唯一能迁移成"启用"的值
+inline constexpr const wchar_t* kMica = L"mica";         // 已下线：迁移成"不启用"
+inline constexpr const wchar_t* kMicaAlt = L"micaalt";   // 已下线：迁移成"不启用"
+}  // namespace backdropmode
+
+inline bool HighContrastActive() {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, &hc, 0) &&
+           (hc.dwFlags & HCF_HIGHCONTRASTON);
+}
+
+// 系统是否支持 DWMWA_SYSTEMBACKDROP_TYPE（Win11 22000+）。
+// RtlGetVersion 不受 manifest 的 GetVersionEx 降级影响；读不到就保守判不支持。
+// 自绘栏透明化必须用这个判据兜底 —— Win10 上属性 38 失败，
+// 透明底下面没有材质，会变成黑洞。
+inline bool BackdropSupported() {
+    using Fn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    static Fn fn = reinterpret_cast<Fn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+    if (!fn) return false;
+    OSVERSIONINFOW vi{};
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    if (fn(&vi) != 0) return false;
+    return vi.dwMajorVersion == 10 && vi.dwBuildNumber >= 22000;
+}
+
+inline void ApplyBackdrop(HWND h, BackdropKind kind, bool extendFrame = false) {
+    if (!h) return;
+    if (HighContrastActive()) kind = BackdropKind::kNone;
+    // 【档位直达：不要把 WS_POPUP 的材质改成别的】
+    // 实测（tools/backdrop_verify/probe_popup.exe mode=0 dark=1）：
+    //   backdrop=1(DWMSBT_MAINWINDOW=2) 黑底遮罩区透出 (40,33,27) 暖灰纹理；
+    //   backdrop=2(DWMSBT_TRANSIENTWINDOW=3) 透出 (84,84,84)。
+    // 档位只有唯一来源 CurrentBackdropKind()，这里原样透传。
+    // 【只剩亚克力一档】云母（浓）被 DWM 退化（attr38=4 与 2 逐字节同色，docs §13.1）、
+    // 云母本身已从产品下线（材质只保留亚克力，开关是布尔 acrylicBackdrop）。
+    int value = 1;  // DWMSBT_NONE
+    if (kind == BackdropKind::kAcrylic) value = 3;  // DWMSBT_TRANSIENTWINDOW
+
+    // 【属性 17 = DWMWA_USE_HOSTBACKDROPBRUSH，在属性 38 之前设】
+    // 语义（微软文档）：非 UWP 窗口借此可用宿主背景笔刷（Compositor.
+    // CreateHostBackdropBrush）做透明效果。Qt Fluent Widgets 也先设它再设 backdrop type。
+    //
+    // 【它不是旋钮 —— 旧注释已撤回】曾据 probe_dc_layer 的横向扫描写下"不设⇒材质区
+    // 全 000000、设了⇒读出渐变 181818→444545"，把它当宿主材质的硬开关。probe_mask
+    // 的单变量复测（不挂 / 挂满尺寸 / 挂 0 尺寸三种挂法 × 开关两组）读数**逐字节相同**
+    // ⇒ 上面那组对比里的差异来自挂法，不是这个属性。本机 build 26300 上该调用还返回
+    // E_INVALIDARG（纯 no-op）。保留调用只为老 build；**别再从它推任何结论**。
+    // 宿主材质由 host_backdrop.cpp::Attach 负责，那里也设一次（幂等，弹层只走本函数）。
+    {
+        BOOL useHostBrush = TRUE;
+        DwmSetWindowAttribute(h, 17, &useHostBrush, sizeof(useHostBrush));
+    }
+
+    const HRESULT hr = DwmSetWindowAttribute(h, 38, &value, sizeof(value));
+    LogDbg(L"[backdrop] hwnd=%p kind=%d value=%d hr=0x%08x", h, static_cast<int>(kind), value, hr);
+
+    // 【框延伸 = 客户区透出材质的唯一入口】
+    // DWMWA_SYSTEMBACKDROP_TYPE 只把材质画在**非客户区背后**（微软文档原文），
+    // 客户区拿不到。要让自绘栏位也透出材质，必须再调 DwmExtendFrameIntoClientArea
+    // 把框延伸进客户区的那几条带子。
+    //
+    // 【延伸区的像素是"遮罩"，不是颜色】实测（tools/backdrop_probe4.cpp）：
+    //   延伸区里 result = min(255, 材质 + 内容)（逐通道，加法饱和）。
+    //   即 黑色 = 完全透明（透出材质）、白色 = 完全不透明、中间色整体被抬升。
+    //   自绘栏位因此把底色刷成**纯黑**，材质就透出来了；
+    //   但也意味着**内容只能比材质更亮才看得见** ⇒ 这条路只支持深色主题
+    //   （浅色主题的材质本身很亮，深色文字会被洗成材质色而消失）。
+    //
+    // 【历史】早先只延伸顶部/底部/左侧三条带，文件列表与弹层留在框外；
+    // 2026-11-29 定案后改为全客户区延伸（见下方"深色 + 材质"段）。
+    //
+    // 【边距的坐标基准 = 客户区顶/底，实测标定过】
+    //   cyTopHeight = 从**客户区顶**往下延伸多少像素；cyBottomHeight = 从
+    //   **客户区底**往上延伸多少像素。两者都是 1:1 的**物理像素**。
+    //   标定证据（tools/backdrop_probe12.cpp，DPI-aware，dpi=120）：
+    //     cyTopHeight = 0/10/20/30/40/60/80/100/140/200
+    //     实际延伸进客户区的高度 = 0/10/20/30/40/60/80/100/140/200（完全一致）
+    //   **不要**再加非客户区高度（标题栏）—— 基准是客户区，加了会多吃一段
+    //   客户区（实测多 38px，正好是标题栏高），把材质推进文件列表区。
+    //   （早先一版探针跑出"斜率 1.25"的假规律，是进程没声明 DPI-aware 导致
+    //     逻辑像素与物理像素混用；DPI-aware 后即为严格 1:1。）
+    //
+    // 【深色 + 材质 = 框延伸吃满整个客户区】用户定案（2026-11-29）：深色主题
+    // 下所有自绘区域（含文件列表、弹层、对话框留白）都要透出真 DWM 材质。
+    // 做法：cyTopHeight = 整个客户区高度，从顶延伸到底 = 全客户区都是遮罩区。
+    // 延伸区的客户区像素是遮罩，自绘底色刷纯黑即透材质
+    // （公式 result = min(255, 材质+内容)，黑=透、白=不透）。
+    // 浅色主题不延伸（extendFrame 传 theme_.dark=false）：浅色材质太亮，
+    // 遮罩动态范围只有 12 级，深色文字会被洗没 —— 且浅色的自绘材质近似已整条
+    // 删除（见上文 ③），所以浅色主题下**根本没有材质**，栏位照常填实色。
+    // 原生 GDI 子控件（LISTBOX/EDIT/COMBOBOX）像素不透明会盖住材质，
+    // 这些区域保持实色底，属平台硬限制。
+    MARGINS m{};
+    if (extendFrame && kind != BackdropKind::kNone) {
+        RECT rc{};
+        GetClientRect(h, &rc);
+        m.cyTopHeight = rc.bottom;  // 从客户区顶延伸到底 = 整个客户区
+    }
+    const HRESULT hr2 = DwmExtendFrameIntoClientArea(h, &m);
+    LogDbg(L"[backdrop] extend hr=0x%08x top=%d bottom=%d left=%d", hr2, m.cyTopHeight,
+           m.cyBottomHeight, m.cxLeftWidth);
 }

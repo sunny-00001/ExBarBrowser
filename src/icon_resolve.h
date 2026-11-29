@@ -21,11 +21,77 @@
 
 namespace ico {
 
+// 展开字符串里的 %VAR%（整串或嵌在路径中间，如 C:\Users\%USERNAME%\x）。
+// 唯一实现原本锁在 icon_resolve.cpp 的匿名 namespace 里，只服务于间接字符串；
+// 地址栏的 %TEMP% 输入需要同一份语义，故提升到这里共用 —— 别再抄第二份。
+// 失败（未定义变量 / 数为 0）时原样返回，让调用方的错误路径照常生效。
+inline std::wstring ExpandEnvironment(const std::wstring& s) {
+    const UINT n = ExpandEnvironmentStringsW(s.c_str(), nullptr, 0);
+    if (!n) return s;
+    std::wstring out(n, L'\0');
+    const UINT written = ExpandEnvironmentStringsW(s.c_str(), &out[0], n);
+    if (!written || written > n) return s;
+    out.resize(written - 1);
+    return out;
+}
+
 // path 可以是：文件系统路径 / "::{GUID}[\子项]" / 友好显示名。
 // small=true 取 16px 槽，false 取 32px 槽。
+// overlayIndex 非空时写入 shell 覆盖图标索引（0 = 无覆盖）—— 与基图标同一次
+// SHGetFileInfo 拿到，不额外查一遍。实测本机 16 项：加 SHGFI_OVERLAYINDEX 只多
+// 0.37 ms/项（1.06 → 1.43），而单独再查一遍是 1.4 ms/项。
 HICON Resolve(const std::wstring& path, bool small);
+HICON ResolveEx(const std::wstring& path, bool small, int* overlayIndex);
 HICON Cached(const std::wstring& path, bool small);
+HICON CachedEx(const std::wstring& path, bool small, int* overlayIndex);
 void ClearCache();
+
+// ---- 按目标像素取**真实尺寸**图标位图（大图标/超大图标档）----
+//
+// 【为什么需要它】Cached/CachedEx 背后是 SHGetFileInfo(SHGFI_ICON)，系统只给
+// 16/32 两档；而 ui_draw 的规则是"槽是上限、不放大"。于是 96/256 的格子画的
+// 还是 32px 图标 —— "大图标"与"中图标"除了格子大小完全一样，用户看到的就是
+// "切档没反应"。这里走 IShellItemImageFactory::GetImage(SIIGBF_ICONONLY)，
+// 按请求尺寸返回 32bpp 带 alpha 的位图（实测 16/32/48/96/256 都能精确拿到，
+// 0~31ms/项）。ICONONLY 明确排除缩略图提取，所以不会在大目录里触发解码风暴。
+//
+// 【借用契约】返回的 HBITMAP 归本模块持有，调用方**只许在本次绘制内使用**：
+// 不得 DeleteObject，不得跨帧保存。与 Cached 的"只借不销毁、永不淘汰"不同，
+// 这里的缓存**有上限且会淘汰**（256px 一枚就是 256KB，几万项会吃掉几个 GB）。
+// 正因为借用期只有一次绘制，淘汰时 DeleteObject 才是安全的。
+//
+// overlayIndex 非空时写入 shell 覆盖图标索引（0 = 无覆盖），与位图同一次查询
+// 拿到，调用方不必再为徽标单独走一遍 CachedEx。
+// 取不到（路径不存在 / 不是 shell 项 / 内存不足）返回 nullptr，调用方退回
+// CachedEx 的 32px HICON —— 大图标档因此是"增强"，不是"必需"。
+HBITMAP Sized(const std::wstring& path, int px, int* outW, int* outH, int* overlayIndex);
+// 换目录 / 换档位时清空（自绘列表是唯一消费者，它知道什么时候这批位图再也用不到）。
+void TrimSizedCache();
+
+// ---- 分帧取图（绘制热路径）----
+//
+// 【为什么必须分帧】实测 96px/256px 各 4.4~4.8ms/项（120 项 531ms），一屏 30 项
+// 就是 130ms 一次绘制 —— 滚动时每次新行露出都要停这么久，用户感觉是"卡"。
+// 所以绘制时只给一个时间预算：预算内的取真图，超了就先画 32px 占位并把
+// "还有没取完的"记下来，由 120ms 轮询补下一帧。视觉上像缩略图逐张变清晰，
+// 而不是整片停顿。
+//
+// 每帧绘制开头调一次 BeginSizedFrame（budgetMs<=0 表示不限，给离屏绘制用）。
+void BeginSizedFrame(int budgetMs);
+// 只查缓存，绝不触发 shell 查询。
+HBITMAP SizedCached(const std::wstring& path, int px, int* outW, int* outH, int* overlayIndex);
+// 缓存命中就返回；未命中且本帧预算还够才真取；预算用完返回 nullptr 并记 pending。
+// 取图**失败**返回 nullptr 但**不**记 pending —— 失败已负缓存，补帧只会重打 shell。
+HBITMAP SizedFrame(const std::wstring& path, int px, int* outW, int* outH, int* overlayIndex);
+// 本帧有因预算被推迟的项（调用方据此安排下一次重绘）。
+bool SizedPending();
+
+// Shell 覆盖图标（OneDrive 云朵 / 本地可用绿勾 / 同步箭头等）的唯一取用入口。
+// overlayIndex 来自 SHFILEINFOW.iIcon 的高 8 位（SHGFI_OVERLAYINDEX）；0 = 无覆盖。
+// 进程级按索引缓存、只借不销毁（与 Cached 同一借用契约）；取不到返回 nullptr。
+// 【为什么单独一个入口】覆盖图标不在文件的基图标里 —— ico::Cached 走的是
+// SHGFI_ICON，没有 SHGFI_ADDOVERLAYS，拿到的永远是纯基图标。
+HICON OverlayIconCached(int overlayIndex);
 
 // 友好显示名 → shell 解析串（"此电脑" → "::{20D04FE0-...}"）。
 //

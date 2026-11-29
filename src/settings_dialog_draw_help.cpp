@@ -64,8 +64,8 @@ void SettingsDialog::PaintRight(HDC dc, const RECT& rc) {
     const int chipW = ui::MeasureText(dc, theme_->fontMono, row->entry->key) + theme_->S(12);
     const int chipRight = std::min(right_.chip.right, right_.chip.left + chipW);
     RECT chip{right_.chip.left, right_.chip.top, chipRight, right_.chip.bottom};
-    ui::FillRound(dc, chip, theme_->bg, theme_->S(3));
-    ui::FrameRectColor(dc, chip, theme_->line);
+    ui::FillRound(dc, chip, theme_->bg, theme_->R(3));
+    ui::FrameRoundColor(dc, chip, theme_->R(3), theme_->line);
     RECT chipText{chip.left + theme_->S(6), chip.top, chip.right - theme_->S(6), chip.bottom};
     ui::DrawTextRow(dc, theme_->fontMono, row->entry->key, chipText, theme_->sub,
                     DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -86,8 +86,8 @@ void SettingsDialog::PaintRight(HDC dc, const RECT& rc) {
     head(right_.head2, kHeadActions);
     if (row->writable) {
         // 恢复默认值：一个按钮样子的框。
-        ui::FillRound(dc, right_.restore, theme_->bg, theme_->S(3));
-        ui::FrameRectColor(dc, right_.restore, theme_->line);
+        ui::FillRound(dc, right_.restore, theme_->bg, theme_->R(3));
+        ui::FrameRoundColor(dc, right_.restore, theme_->R(3), theme_->line);
         RECT rtext{right_.restore.left + theme_->S(10), right_.restore.top, right_.restore.right,
                    right_.restore.bottom};
         ui::DrawTextRow(dc, theme_->font, L"恢复默认值", rtext, theme_->text,
@@ -122,7 +122,10 @@ void SettingsDialog::PaintRight(HDC dc, const RECT& rc) {
 }
 
 void SettingsDialog::PaintStatus(HDC dc, const RECT& rc) {
-    ui::FillRectColor(dc, rc, theme_->bg);
+    // 与对话框其余面板同一判据（settings_dialog_draw.cpp 的 PaintBuffered 就是
+    // SurfaceBackgroundFill）：材质开启时这里是纯黑遮罩，直接填 theme_->bg 会在
+    // 对话框底部留一条比周围亮一档的横带。
+    ui::FillRectColor(dc, rc, SurfaceBackgroundFill(*theme_, theme_->bg));
     ui::DrawSeparator(dc, rc, false, theme_->line);
 
     // 左边：最近一次动作的结果（成功 / 失败）。

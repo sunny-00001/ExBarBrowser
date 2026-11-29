@@ -13,6 +13,7 @@
 #include "platform_win.h"
 #include "settings_bounds.h"
 #include "ui_draw.h"
+#include "centered_edit.h"
 
 void NavBar::Layout() {
     if (!hwnd_ || !theme_) return;
@@ -36,9 +37,14 @@ void NavBar::Layout() {
         ReleaseDC(hwnd_, dc);
     }
 
-    // 框高独立（28px@96DPI）：量的是边框；偶数框高+偶数行高 → 上下留白严格相等。
-    int fieldH = theme_->S(kFieldH96);
-    if (fieldH & 1) ++fieldH;
+    // 规格（96dpi）：框/单行总高 28、选中块 24、上下各内缩 2（28=24+2*2，
+    // 编译期已断言）。代码只写标准值，缩放统一走 S() —— 系统算出来多少就是
+    // 多少，不在这里手动换算，也不为凑某个物理像素改写公式。
+    //
+    // 【两个矩形，别合成一个】外框 28（描边画它）、选中块 24（蓝底画它）。
+    // 合成一个矩形时，蓝底与描边落在同一处 → 蓝底紧贴描边、看着像盖住边框
+    // （用户报的"蓝底盖住边框"）。两个矩形分开，中间自然露出 2px 底色。
+    const int fieldH = theme_->S(kRowH96);
     const int cy = rc.bottom / 2;                 // 按钮与字段共用中心线
     const int fy = cy - fieldH / 2;
     const int fieldLeft = (buttons_.empty() ? theme_->S(kX96) : buttons_.back().rc.right) + gap +
@@ -65,15 +71,31 @@ void NavBar::Layout() {
     }
     const int addrRight = fieldRight - (searchW ? searchW + theme_->S(kGap96) : 0);
     fieldRc_ = {fieldLeft, fy, addrRight, fy + fieldH};
+    // 28 → 缩 1px → 26 → 缩 1px → 24（96dpi 标准值，S() 统一缩放）。
+    const int frameInset = theme_->S(kFrameInset96);
+    fieldFrameRc_ = {fieldRc_.left, fieldRc_.top + frameInset,
+                     fieldRc_.right, fieldRc_.bottom - frameInset};
+    const int selInset = theme_->S(kSelInset96);
+    fieldSelRc_ = {fieldFrameRc_.left, fieldFrameRc_.top + selInset,
+                   fieldFrameRc_.right, fieldFrameRc_.bottom - selInset};
+    // 高亮格右缘贴齐地址框边框：原来右边留 kPad96=4px，悬浮时高亮块与边框之间
+    // 露出一条底色缝，看着像"没对齐"。左缘保持不动 —— 面包屑可用宽 / 裁剪线
+    // 都取自 dropRc_.left，右移会平白挤掉一段路径；EDIT 宽度也按 left 算，不受影响。
     dropRc_ = {fieldRc_.right - theme_->S(kPad96) - theme_->S(kDrop96), fieldRc_.top,
-               fieldRc_.right - theme_->S(kPad96), fieldRc_.bottom};
+               fieldRc_.right, fieldRc_.bottom};
     LayoutSearch(fieldRight, fy, fieldH, lineH);
 
-    // EDIT 只占文字行并居中：拉满整框会让文字贴顶，选中态与面包屑错位。
+    // EDIT 占满内腔高（24px），文字行由共享组件用 EM_SETRECT 精确居中。
+    // 单行 EDIT 文字恒贴客户区顶、EM_SETRECT 无效，挪窗口只能在"上宽/下宽"之间
+    // 来回翻，做不到真正对称；多行 EDIT 的文本矩形顶 = (内腔高 - 行高)/2，
+    // 文字与选中高亮都落在行上，上下留白相等。
     if (edit_) {
-        const RECT lineRc = ui::CenteredLineRect(fieldRc_, lineH);
-        int eW = fieldRc_.right - fieldRc_.left - theme_->S(kDrop96) - theme_->S(kPad96) - 1;
-        MoveWindow(edit_, fieldRc_.left + 1, lineRc.top, eW > 0 ? eW : 0, lineRc.bottom - lineRc.top, TRUE);
+        const int hInset = std::max(theme_->S(kSelInset96), theme_->radiusField());
+        int eW = fieldSelRc_.right - fieldSelRc_.left - theme_->S(kDrop96) - theme_->S(kPad96) -
+                 hInset * 2;
+        if (eW < 0) eW = 0;
+        const int innerH = fieldSelRc_.bottom - fieldSelRc_.top;
+        ui::edit::Place(edit_, fieldSelRc_.left + hInset, fieldSelRc_.top, eW, innerH, lineH);
     }
 
     segRects_.clear();
@@ -96,12 +118,25 @@ void NavBar::Layout() {
     std::vector<int> widths(parts.size(), 0);
     int total = 0;
     for (size_t i = 0; i < parts.size(); ++i) {
-        widths[i] = ui::MeasureText(dc, theme_->font, parts[i].label) + sepW;
+        // 幽灵段是斜体绘制的，量宽也必须用同一把字体 —— 斜体字形普遍比正体宽，
+        // 用正体量出来的框会裁掉最后一个字的右半边（尤其中文）。
+        HFONT f = (parts[i].ghost && theme_->fontItalic) ? theme_->fontItalic : theme_->font;
+        widths[i] = ui::MeasureText(dc, f, parts[i].label) + sepW;
         total += widths[i];
     }
     const int startX = moreRc_.right;
     const int avail = dropRc_.left - startX;
-    while (total > avail && firstShown_ + 1 < static_cast<int>(parts.size())) {
+    // Opus：溢出菜单里绝不出现幽灵段，且字段至少留住一段真实路径 ——
+    // 否则窄窗口下会只剩一个孤零零的历史段，完全看不出当前在哪。
+    size_t ghostStart = parts.size();
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (parts[i].ghost) {
+            ghostStart = i;
+            break;
+        }
+    }
+    const int maxFirst = static_cast<int>(ghostStart) - 1;
+    while (total > avail && firstShown_ < maxFirst) {
         total -= widths[static_cast<size_t>(firstShown_)];
         ++firstShown_;
     }

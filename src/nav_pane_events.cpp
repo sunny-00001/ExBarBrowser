@@ -37,10 +37,13 @@ bool CursorOverNavItem(NavPane* owner) {
 //
 // 【为什么不在 OnBeforeContextMenu 里直接 Show】那是 shell 的事件回调栈，弹层
 // 自己的模态循环会重入 NSTC 的消息状态，之前实测卡死。PostMessage 把显示时机
-// 移到正常消息循环，既避开重入，也保住 NSTC 对“是否替换菜单”的契约。
-class DeferredBlankMenu final : public IContextMenu3 {
+// 移到正常消息循环，既避开重入，也保住 NSTC 对"是否替换菜单"的契约。
+//
+// msg 是"回到消息循环后该投哪条"：空白区与节点各一条（见 common.h）。
+// 两条路径共用本类，差别只在 msg 与投递前记下的目标路径 —— 显示代码因此只有一份。
+class DeferredMenu final : public IContextMenu3 {
 public:
-    explicit DeferredBlankMenu(HWND host) : host_(host) {}
+    DeferredMenu(HWND host, UINT msg) : host_(host), msg_(msg) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -70,8 +73,7 @@ public:
         if (!posted_ && IsWindow(host_)) {
             POINT screen{};
             if (GetCursorPos(&screen)) {
-                PostMessageW(host_, WM_APP_NAV_BLANK_MENU, 0,
-                             MAKELPARAM(screen.x, screen.y));
+                PostMessageW(host_, msg_, 0, MAKELPARAM(screen.x, screen.y));
                 posted_ = true;
             }
         }
@@ -90,12 +92,23 @@ public:
     }
 
 private:
-    ~DeferredBlankMenu() = default;
+    ~DeferredMenu() = default;
 
     LONG ref_ = 1;
     HWND host_ = nullptr;
+    UINT msg_ = 0;
     bool posted_ = false;
 };
+
+// 造一个延后菜单并按 riid 交出接口。不支持的 riid 原样失败，让 NSTC 退回自己的
+// 默认处理，绝不留下未初始化的 ppv（返回 S_OK 却没填 ppv 会让 NSTC 解引用空指针）。
+HRESULT MakeDeferredMenu(HWND host, UINT msg, REFIID riid, void** ppv) {
+    DeferredMenu* menu = new (std::nothrow) DeferredMenu(host, msg);
+    if (!menu) return E_OUTOFMEMORY;
+    const HRESULT hr = menu->QueryInterface(riid, ppv);
+    menu->Release();
+    return hr;
+}
 }  // namespace
 
 // INameSpaceTreeControlEvents 适配器。
@@ -233,20 +246,35 @@ public:
     // 这两个回调的 riid/ppv 是给宿主**替换菜单**用的：系统只看 HRESULT，
     // 不会检查 ppv 是否真的写了指针。返回 S_OK 却没填 ppv，NSTC 随后会
     // 解引用空指针 —— 实机症状就是"右键选中项/空白区后卡死"。
-    // 选中项：交回 NSTC/shell 用默认 IContextMenu（Pin/打开/属性都有）。
-    // 空白区：NSTCS2_SHOWNULLSPACEMENU 打开后 psi 为 null；再经 TreeView 命中
-    // 测试确认不在行上，交出 DeferredBlankMenu。它不产生原生菜单项，只把真正的
-    // 弹层投到宿主消息循环，走书签栏同一条 ui::Menu::Show 路径。
+    //
+    // 两条分支各自交出同一个占位 IContextMenu（DeferredMenu），区别只在
+    // "回到消息循环后投哪条消息"：
+    //   · 节点（psi 非空，或 psi 为空但命中测试在行上）→ WM_APP_NAV_NODE_MENU，
+    //     目标路径先记进 pendingMenuPath_；显示的是本工程自己的动词
+    //     （新标签/新窗口/终端/复制路径/加书签/属性/刷新/展开全部）。
+    //   · 空白区 → WM_APP_NAV_BLANK_MENU（刷新/展开全部）。
+    //
+    // 【为什么不干脆交回 shell 的默认菜单（E_NOTIMPL）】那条路上树的右键只有
+    // shell 动词，用户拿不到"在新标签页中打开"这类本工程的核心动作（A-6）。
+    // 代价是失去 shell 扩展往树节点菜单里插的项；同一个文件夹的完整 shell 菜单
+    // 仍可从文件区（Shift+F10）拿到，导航树只提供导航语义的动作。
     HRESULT STDMETHODCALLTYPE OnBeforeContextMenu(IShellItem* psi, REFIID riid,
                                                    void** ppv) override {
-        if (psi || !owner_ || !ppv) return E_NOTIMPL;
+        if (!owner_ || !ppv) return E_NOTIMPL;
+        // 节点：**有 psi 就是节点**（键盘 Shift+F10 时光标不在树上，不能拿命中测试
+        // 当唯一判据）。路径先记进 pendingMenuPath_，再交出占位菜单。
+        if (psi) {
+            owner_->pendingMenuPath_ = PathOfItem(psi);
+            const HRESULT hr = MakeDeferredMenu(owner_->host_, WM_APP_NAV_NODE_MENU, riid, ppv);
+            LogDbg(L"[navpane] 节点右键：%s，延后到 ui::Menu::Show，hr=0x%08lX",
+                   owner_->pendingMenuPath_.c_str(), static_cast<unsigned long>(hr));
+            return hr;
+        }
+        // psi 为空但命中在行上：某些 Windows 版本对所有树右键都把 psi 传成 null
+        // （真实点中项也是）。拿不到路径就没法建"按节点动作"的菜单，
+        // 交回 NSTC 用默认菜单 —— 至少不会把节点误当成空白区。
         if (CursorOverNavItem(owner_)) return E_NOTIMPL;
-        DeferredBlankMenu* menu = new (std::nothrow) DeferredBlankMenu(owner_->host_);
-        if (!menu) return E_OUTOFMEMORY;
-        // QueryInterface 负责按 riid 写出 ppv；不支持的 riid 原样失败，
-        // 让 NSTC 退回自己的默认处理，绝不留下未初始化的 ppv。
-        const HRESULT hr = menu->QueryInterface(riid, ppv);
-        menu->Release();
+        const HRESULT hr = MakeDeferredMenu(owner_->host_, WM_APP_NAV_BLANK_MENU, riid, ppv);
         LogDbg(L"[navpane] 空白区右键：延后到 ui::Menu::Show，hr=0x%08lX",
                static_cast<unsigned long>(hr));
         return hr;

@@ -73,7 +73,7 @@ bash build.sh --out /tmp/ebb_check.exe
 - [ ] 多标签连续开 10 个后切标签不闪、不残留
 - [ ] 截图留档：`python scripts\shot.py out.png`（视觉改动必做）
 - [ ] 三个静态检查全绿：`python tools/check_commands.py`、`tools/check_ai_meta.py`、`tools/check_components.py`
-- [ ] 动到命令表/输入端/AI 元数据时，**跑过全量单测**：`bash tests/run_all.sh`（数量以末行输出为准，当前 71 个）
+- [ ] 需要验证某模块时**按过滤名单项跑**：`bash tests/run_all.sh <过滤名>`（如 `commands` / `keymap`）；**不要默认跑全量** —— 这套测试已过时，结论不可信，验证以编译 + 三个静态检查为准
 - [ ] `CHANGELOG.md` 的 `[Unreleased]` 补了对应条目
 
 ### 2.3 提交

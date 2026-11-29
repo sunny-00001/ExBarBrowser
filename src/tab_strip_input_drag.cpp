@@ -36,7 +36,9 @@ bool TabStrip::HandleDragCommit(HWND h) {
     // 消息入队后集合可能已被别的消息改动，下标会指错标签。
     // to（落点）仍是下标 —— 那是空间语义，用户预期就是"放到那个位置"。
     if (tear && fromId >= 0) {
-        skipNextAnim_ = true;   // 预览已让位，落位后别再弹回重滑
+        // 【不设 skipNextAnim_】tear-off 是把标签移出本窗口：剩余标签相对顺序不变，
+        // AnimateTo 会在 reordered=false 处早退，标志根本不会被消费 —— 残留到下一次
+        // 真正的重排（命令/热键移动标签）就把那次动画误吞掉。这里没有"落位重滑"要跳。
         PostMessageW(parent_, WM_APP_TAB_TEAROFF, static_cast<WPARAM>(fromId), 0);
     } else if (moved && fromId >= 0) {
         skipNextAnim_ = true;

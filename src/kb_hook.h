@@ -17,10 +17,11 @@
 
 namespace kbhook {
 
-// 修饰键位域（与 chord::kCtrl/kShift/kAlt 同值，见 chord.h）。
+// 修饰键位域（与 chord::kCtrl/kShift/kAlt/kWin 同值，见 chord.h）。
 constexpr int kCtrl = 1;
 constexpr int kShift = 2;
 constexpr int kAlt = 4;
+constexpr int kWin = 8;
 
 // 一次按键事件（由钩子线程投递到主线程）。
 struct KeyEvent {

@@ -154,7 +154,7 @@ bool ShellContextMenu::OnDrawItem(DRAWITEMSTRUCT* item) const {
     // 这就是书签菜单/所有自绘弹层的同一套高亮口径。
     dp.hot = (item->itemState & (ODS_SELECTED | ODS_HOTLIGHT)) ? static_cast<int>(i) : -1;
     dp.curSel = -1;
-    dp.checkCol = HasCheckedRow(drawRows_);
+    // 左侧单槽（方案 C）：checkCol 保留兼容，绘制层已忽略。
     return PopupDrawItem(item->hDC, &rowDraw, dp);
 }
 

@@ -146,6 +146,9 @@ void App::RegisterConfigCommands() {
         // 方向：SetPaneVertical 是翻转语义（同值就短路），而这里新值**已经**写进
         // Settings 了 —— 调它等于什么都不做，所以走"按当前值落地"那个入口。
         if (key == L"paneVertical") ApplyPaneVertical();
+        // 自绘文件列表：立即切换所有窗格的可见实现（不重建标签、不丢导航历史）。
+        // 底层 shell 视图保持导航/选中同步，文件操作与右键菜单继续由 shell 提供。
+        if (key == L"customFileList") ApplyCustomFileList();
         // 全局导航树的显隐只有一个开关（showNavPane）：它不再挂在任何窗格上，
         // 所以必须在这里落地 —— 否则改了设置要重启才看见。
         if (key == L"showNavPane") ApplyNavPane();
@@ -160,6 +163,12 @@ void App::RegisterConfigCommands() {
         if (cfgapply::AffectsHistoryLimits(key)) ApplyHistoryLimits();
         // 状态栏段显隐：段集变了要重新喂给栏（Layout 由下面统一做）。
         if (cfgapply::AffectsStatusBar(key)) statusBar_.SetEnabledSegments(Config::Get().s().statusSegs);
+        // 标签栏自己的几何（标签宽度 / 形状）：要重排 + 重绘**标签栏**。
+        // 不走 AffectsLayout —— 那条只管整窗客户区的分配；App::Layout 只
+        // MoveWindow 标签栏，尺寸没变时不发 WM_SIZE，标签栏于是不会自己重排，
+        // 表现就是"config.set tabShape 返回 ok、界面却没变"。
+        if (key == L"tabShape" || key == L"tabMinWidth" || key == L"tabMaxWidth")
+            tabStrip_.RefreshLayout();
 
         SyncChrome();
         // 布局最后做：它读的是 Settings 的**最终值**（上面的分支可能又改了字段，

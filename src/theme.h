@@ -25,13 +25,21 @@ bool ModePrefersDark(const std::wstring& mode);
 // 配置项支持热改：改完之后 App::ApplyTheme() 重新 Reload 一次就换配色。
 bool ThemePrefersDark();
 
+// 当前配置的窗口材质（唯一判据：Config::s().acrylicBackdrop，只剩亚克力一档）。
+// 与 ThemePrefersDark 同款放在这里：十几个 ApplyBackdrop 调用点若各自去读配置
+// 并判断开关，就各有一次"什么时候算关"的口径，迟早分叉。
+BackdropKind CurrentBackdropKind();
+
+// 当前是否真有材质可见（档位非 off 且系统未处于高对比度）。
+// 自绘栏据此决定"填不透明底色"还是"不填、让材质透出来"——
+// 判据必须与 ApplyBackdrop 的高对比度门同源，否则关材质时栏底会变透明黑洞。
+bool BackdropVisible();
+
 struct Theme {
     bool dark = true;
     int dpi = 96;
 
-    COLORREF bg{};      // 内容区/视图底
-    COLORREF bar{};     // 工具栏底
-    COLORREF barAlt{};  // 输入框/次级底
+    COLORREF bg{};      // 内容区/视图底 —— 也是所有自绘栏的底（见 BarBackgroundFill）
     COLORREF hover{};
     COLORREF pressed{};
     COLORREF line{};
@@ -46,9 +54,17 @@ struct Theme {
     COLORREF listBg{};
     COLORREF listHot{};
     COLORREF listSel{};
+    // 文件列表**表头列**的悬停底。与 listHot / listSel 取值相同（深取 listHot、
+    // 浅取 listSel），单独一个名字是为了让"浅色淡蓝 / 深色灰"这个选择住在
+    // 调色板里，而不是散在绘制代码的 `dark ? A : B` 三元里。
+    COLORREF headerHover{};
     COLORREF selSolid{};     // 实心强调选中底（弹层高亮行铺满）
     COLORREF selSolidFg{};   // 实心强调选中上的文字色
     COLORREF panelBorder{};  // 浮层外框 1px
+    // 非激活标签的底色（斜切标签样式用）。经典圆角样式的非激活标签透出栏底、
+    // 不填；斜切样式必须有一层浅灰底，否则标签与栏底糊成一片、看不出标签形状。
+    // 色值来自 ui_palette.h 的 tabFill（浅 #DCE1E7 / 深 #2A2A2A）。
+    COLORREF tabFill{};
     // 设置对话框的四档底（语义见 ui_palette.h 的说明）：
     // 说明面板底 / 左栏当前分类底 / 中栏当前行底 / 行悬停底。
     COLORREF panelBg{};
@@ -63,10 +79,30 @@ struct Theme {
     COLORREF paneSep{};
     COLORREF danger{};      // 出错（值非法 / 操作被拒）
 
-    // 96 DPI 逻辑圆角（用 S() 换算）。以前只有导航栏按钮有圆角（写死在
-    // nav_bar_draw.cpp 的私有 FillRound 里），其余栏是直角 —— 统一到这里。
+    // 96 DPI 逻辑圆角（用 R() 换算，受 roundedCorners 开关控制）。
+    // 以前只有导航栏按钮有圆角，其余栏是直角 —— 统一到这里后，开关一关
+    // 半径全部归零，FillRound/FrameRoundColor 自动退化成直角，不留第二套画法。
+    bool rounded = true;                 // 由 Theme::Init 从 Config 读取
     int radiusBtn96 = 4;
+    int radiusField96 = 4;   // 地址框/搜索框：与按钮同档（Win11 输入框 4px）
+    int radiusTab96 = 4;     // 标签圆角：语义独立，将来可单独调
     int radiusPopup96 = 6;
+
+    // ---- 标签斜切形状的比例令牌（千分比，按标签**高度**换算）----
+    //
+    // 【为什么是比例而不是像素】标签栏高度本身是设置项（18..48dp）：写死像素在
+    // 18px 栏高下会把标签吃掉一半，在 48px 栏高下又显得太小。比例跟着高度走，
+    // 任何栏高下形状都占同样的百分比。
+    //
+    // 【数值来自对目标图的亚像素反推】侧边每侧从顶到底外扩 D = 0.584H，
+    // 相邻标签顶边之间的缝宽 G = 0.660H（推导与残差见 tab_shape.h 的文件头）。
+    // 这里是这两个比例的**唯一出处**：形状模块只收换算好的像素，不自己再写一份。
+    static constexpr int tabSlantDPerMille = 584;
+    static constexpr int tabSlantGPerMille = 660;
+    // 运行值：barH 是标签栏的**物理**高度（像素，已含 DPI 换算）。
+    // 比例乘在物理高度上才等于物理比例 —— 传逻辑高度会让 DPI 一放大就脱节。
+    int tabSlantD(int barH) const { return barH * tabSlantDPerMille / 1000; }
+    int tabSlantGap(int barH) const { return barH * tabSlantGPerMille / 1000; }
 
     // ---- 双栏分割 ----
     // 【实体分隔条，遮住两侧视图边框】
@@ -180,8 +216,6 @@ struct Theme {
     // 深色底下压暗一档的蓝在深色标签上根本看不见。
 
     HBRUSH brBg{};
-    HBRUSH brBar{};
-    HBRUSH brBarAlt{};
     HBRUSH brHover{};
     HBRUSH brPressed{};
     HBRUSH brEdit{};
@@ -198,6 +232,9 @@ struct Theme {
 
     HFONT font{};
     HFONT fontBold{};
+    // 斜体：面包屑的"幽灵路径"专用（Directory Opus 的 ghost breadcrumbs 默认斜体）。
+    // 不复用 fontBold 改倾斜：加粗+倾斜是另一种观感，且加粗字体可能被正文多处共用。
+    HFONT fontItalic{};
     // 等宽字体：序列键 / 命令 id / 序号列要等宽对齐（正文用 UI 字体）。
     // 列表用 fontMono（与正文同号），输入区缓冲用 fontMonoBig（大一号）。
     HFONT fontMono{};
@@ -220,9 +257,18 @@ struct Theme {
     void Reload(HWND hwnd, int dpiOverride = 0);
 
     int S(int px) const { return MulDiv(px, dpi, 96); }
-    // 令牌版：圆角由 Theme 统一给出，绘制处不再写裸像素。
-    int radiusBtn() const { return S(radiusBtn96); }
-    int radiusPopup() const { return S(radiusPopup96); }
+    // 向下取整版：只给"行内空隙"这类**不该被四舍五入放大**的量用。
+    // MulDiv 在 125% 下把 2px 算成 2.5→3px，于是"文字上下各 2px"变成各 3px ——
+    // 差 1px 看着就是空腔回来了（地址框曾因此从 24 变 26）。Windows 自己的行规则
+    // 是"行高 = 内容 + 上下各 2px"，那 2px 在 100%/125% 都还是 2，150% 才 3。
+    int SFloor(int px) const { return px * dpi / 96; }
+    // 圆角令牌版：全局开关关掉时一律 0，绘制原语按既有规则退化成直角。
+    // 所有栏内元素只从这里取半径，不要在调用点写 S(裸数字)。
+    int R(int px96) const { return rounded ? S(px96) : 0; }
+    int radiusBtn() const { return R(radiusBtn96); }
+    int radiusField() const { return R(radiusField96); }
+    int radiusTab() const { return R(radiusTab96); }
+    int radiusPopup() const { return R(radiusPopup96); }
     // 图标尺寸令牌版：调用方一律用这几个，不再各自 S(裸数字)。
     int iconChevron() const { return S(iconChevron96); }
     int iconGlyph() const { return S(iconGlyph96); }
@@ -243,6 +289,56 @@ struct Theme {
     // 色板名字（右键菜单的二级列表用）。
     static const wchar_t* TabColorName(int idx);
 };
+
+// 自绘栏位的底色（唯一的判据出口，五根栏共用）。
+//
+// 【栏位底就是视图底】取值恒为 t.bg —— 以前这里还有一个独立的 bar 令牌
+// （浅 #f3f3f3 / 深 #1e1e1e），与文件列表的 viewBg 不同色，深浅两套下都能看到
+// 一条色差分界。底不该有第二个来源，那个令牌已删除：本函数只剩"栏位用 bg"这一层语义。
+//
+// 【材质开启时为什么刷纯黑】DWM 框延伸区里，客户区像素是**遮罩**而不是颜色：
+// 实测 result = min(255, 材质 + 内容)（逐通道，**加法饱和**），
+// 于是黑色 = 完全透明（透出材质）、白色 = 完全不透明。
+//
+// 【为什么是加法而不是 alpha 混合 —— 2026-11-29 二次实测】旧注释写的是
+// result = 材质 + 内容*(255-材质)/255，它会把"内容 128"算成 170；实测 212。
+// 三点判据（材质 84，导航树滚动条 NC 带上分带涂色读出）：内容 0/128/255 →
+// 84/212/255，加法逐点吻合（旧式差 42 级）。**内容是被整体抬升，不是被衰减**
+// ⇒ 材质区里画 0x2A 的悬停底会读成 0x7E，配色要按"目标值 - 材质值"反推。
+// 栏位刷纯黑 ⇒ 材质透出栏位背景；栏位内容照常画在黑底上。
+//
+// 【为什么只有深色主题能用这条路】同一公式意味着**内容只能比材质更亮才看得见**。
+// 深色主题的材质本身就深，浅色文字压在上面几乎不受影响；
+// 浅色主题的材质很亮，深色文字会被洗成材质色而消失 —— 那种情况下必须保持不透明底。
+//
+// 判据与 BackdropVisible 同源（高对比度下自动退回不透明底）。
+COLORREF BarBackgroundFill(const Theme& t);
+
+// 任一自绘表面的底色判据（栏位 / 文件列表 / 弹层 / 对话框客户区通用）。
+// opaque = 该表面无材质时的实色底（栏位与视图同为 t.bg、列表 t.listBg）。
+//   无材质      -> opaque（原实色）
+//   深色+材质   -> 纯黑（框延伸遮罩，DWM 合成时透出真材质）
+//   浅色        -> 恒为 opaque（浅色没有材质：框延伸会洗没深色文字，自绘近似已删）
+// 判据只此一处；各表面不要各自判断档位/主题，避免两套真相。
+COLORREF SurfaceBackgroundFill(const Theme& t, COLORREF opaque);
+
+// 导航树的背景色（树只能填纯色：TVM_SETBKCOLOR）。
+// 判据收口在这里 —— nav_pane 只调它，不要在那边各判一套：
+//   · 深色主题 + 材质开：刷**纯黑**。客户区在框延伸里，而延伸区的像素是遮罩
+//     （黑 = 完全透明）⇒ 材质从树的背景透出来。
+//   · 其它（浅色 / 材质关）：t.bg。浅色下没有材质可用，树也不必对齐纹理。
+COLORREF NavTreeBackgroundFill(const Theme& t, HWND owner);
+
+// 【框延伸路线是否生效】材质可见 **且** 走"框延伸 + 遮罩"这条路线。
+//
+// 只有深色主题成立：遮罩公式 result = min(255, 材质+内容) 决定了
+// 内容只能比材质更亮才看得见 —— 浅色材质的动态范围只有 12 级（243..255），
+// 深色文字必被洗没（详见 theme.cpp 的 BarBackgroundFill）。
+//
+// **导航树的背景色也按它决定**：材质开启时树刷纯黑（黑 = 完全透明），
+// 材质才能从树的背景透出来。判据必须与栏位底色同源，否则会出现
+// "栏位有材质、树是一块死黑"（或反之）的两套真相。
+bool BackdropFrameActive(const Theme& t);
 
 // 进程级深色模式（uxtheme 未文档化导出，Win10 1903+）。
 // 不调用它时，IExplorerBrowser 托管的 Shell 视图会固定浅色（实测白底）。

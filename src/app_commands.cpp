@@ -13,6 +13,9 @@
 #include "hotkey_manager.h"
 #include "text_file.h"
 
+#include "view_mode_apply.h"    // P0：按路径优先级解析视图档位（两处共用一份口径）
+#include "custom_file_list.h"   // 自绘列表：视图档位要同步，否则 F1 切了没反应
+
 #include <string>
 
 namespace {
@@ -85,19 +88,42 @@ void App::OpenPathInNewWindow(const std::wstring& path) {
     ShellExecuteW(hwnd_, L"open", ExePath().c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
-void App::ApplyViewMode(int index) {
-    if (index < 0 || index >= static_cast<int>(kViewModeCount)) return;
+bool App::ApplyViewMode(int index) {
+    if (index < 0 || index >= static_cast<int>(kViewModeCount)) {
+        CommandBus::Get().NoteFailure(L"视图档位越界");
+        return false;
+    }
     ShellView* host = ActiveShellViewHost();
-    if (!host) return;
+    if (!host) {
+        CommandBus::Get().NoteFailure(L"没有活动视图");
+        return false;
+    }
     host->SetViewMode(kViewModes[index].fvm, kViewModes[index].icon);
     viewMode_ = index;
     SyncZoomSlider();   // 换模式会换图标尺寸，滑块要跟着走
-    // 视图模式是用户偏好（不是某个目录的状态），改了就落盘，下次启动直接套用。
-    Settings& s = Config::Get().mutableSettings();
-    if (s.viewMode != index) {
-        s.viewMode = index;
-        Config::Get().Save();
+    // 自绘层是盖在 shell 上的兄弟窗口：只换 shell 的 FVM 会被它挡住，用户看到
+    // "切了没反应"（F1）。**只推当前活动视图对应的那一个窗格** —— 命令作用域是
+    // CurrentTab；广播到所有标签会让别的标签下一拍被各自的目录规则拉回，产生
+    // "切档 → 120ms 后跳回"的闪烁，并顺手重置它们的滚动位置。
+    Tab* t = nullptr;
+    int paneIdx = 0;
+    if (FindPane(host, &t, &paneIdx)) {
+        Pane* p = PaneAt(t, paneIdx);
+        if (p && p->customView) p->customView->SetViewMode(index);
     }
+    // 【2026-11-28 二次定案：默认跟随系统，手动点档位 = 记住当前目录】
+    // 出厂 viewFollowSystem=true 时已经没有"全局默认档自动套用"这回事 —— 系统
+    // 默认可以是任何档位（由文件夹模板 / ShellBag 决定）。所以原先"点中的档位
+    // 等于基线就删规则"的优化现在会把用户刚点的设置直接抹掉，必须去掉：
+    // 任何手动点档都写入①覆盖表（作用于该目录及子目录）。
+    // 回到系统默认的入口是「清除此目录的视图记忆」(view.mode.forget)。
+    // 搜索视图不参与记忆（策略豁免），只做本次生效。
+    Settings& s = Config::Get().mutableSettings();
+    const std::wstring& path = host->path();
+    if (path.empty() || searchurl::IsSearchTitle(path)) return true;   // 已生效，但不记忆
+    viewmodeapply::SetDirRule(&s, path, index);
+    Config::Get().Save();
+    return true;
 }
 
 // 把配置里的视图偏好（模式/排序/分组/窗格）套到某个标签上。
@@ -106,10 +132,37 @@ void App::ApplyViewMode(int index) {
 void App::ApplyPersistedViewState(ShellView* view) {
     if (!view) return;
     const Settings& s = Config::Get().s();
-    const int mode = (s.viewMode >= 0 && s.viewMode < ViewModeCount()) ? s.viewMode : 3;
-    view->SetViewMode(kViewModes[mode].fvm, kViewModes[mode].icon);
-    // 档位也要跟着走：viewMode_ 是"当前档位"的唯一活状态（状态栏/视图菜单/ai::State 都读它）。
-    viewMode_ = mode;
+    // -1 = 本次不套用：搜索视图 / 未手动设置而跟随系统默认。
+    const int mode = viewmodeapply::ResolveForPath(view->path(), s);
+    int resolved = mode;  // 本次真正落定的档位；-1 表示两路都没定下来
+    if (mode >= 0) {
+        view->SetViewMode(kViewModes[mode].fvm, kViewModes[mode].icon);
+        viewMode_ = mode;
+    } else {
+        // 不重套档位，但活状态必须跟上视图的真实档位 —— 否则视图菜单打勾、
+        // 状态栏、缩放滑块都停在旧值（例如上一次导航留下的"详细信息"）。
+        int fvm = 0, icon = 0;
+        if (view->GetViewMode(&fvm, &icon)) {
+            const int idx = viewmode::ModeIndexFor(fvm, icon);
+            if (idx >= 0) {
+                viewMode_ = idx;
+                resolved = idx;
+            }
+        }
+    }
+    // 自绘层有自己的 viewMode_，不吃 shell 的 SetViewMode。这里不推，它就一直
+    // 停在上一档 —— "跟随系统默认"分支尤其明显（shell 已是详细信息，自绘层
+    // 还画着大图标）。建视图早期 customView 还不存在，FindPane 取不到就跳过，
+    // 之后的定时收敛会补上。
+    if (resolved >= 0) {
+        Tab* t = nullptr;
+        int paneIdx = 0;
+        if (FindPane(view, &t, &paneIdx)) {
+            Pane* pn = PaneAt(t, paneIdx);
+            if (pn && pn->customView) pn->customView->SetViewMode(resolved);
+        }
+    }
+    // 排序/分组与档位无关：不能因为"跟随系统默认"就连带跳过。
 
     if (IShellView* sv = view->CurrentView()) {
         // 显式传方向：启动恢复不能走"再点一次反向"的交互语义，否则降序会被翻回升序。
@@ -232,17 +285,6 @@ bool App::TransferSelTo(const std::vector<std::wstring>& targets, const std::wst
 }
 
 int App::ViewModeCount() { return static_cast<int>(kViewModeCount); }
-
-int App::ViewModeIndexFor(int fvm, int iconPx) {
-    const int n = ViewModeCount();
-    // 先精确匹配 (fvm, icon)：表里 FVM_THUMBNAIL 有 256/96/48 三档，只按 fvm 会认错。
-    for (int i = 0; i < n; ++i)
-        if (kViewModes[i].fvm == fvm && kViewModes[i].icon == iconPx) return i;
-    // 退一步只按 fvm 匹配（图标尺寸可能被 shell 归一化过）。
-    for (int i = 0; i < n; ++i)
-        if (kViewModes[i].fvm == fvm) return i;
-    return -1;
-}
 
 void App::RegisterCommands() {
     RegisterTabCommands();

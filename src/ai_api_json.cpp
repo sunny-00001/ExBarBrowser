@@ -60,6 +60,14 @@ std::wstring StateToJson(const StateSnapshot& s) {
     v.Set(L"itemCount", json::Value::MakeInt(static_cast<int>(s.itemCount)));
     v.Set(L"viewMode", json::Value::MakeInt(s.viewMode));
 
+    // ---- 视图模式策略的可回读面 ----
+    v.Set(L"viewReapplyOnNav", json::Value::MakeBool(s.viewReapplyOnNav));
+    v.Set(L"viewSysFolderMode", json::Value::MakeInt(s.viewSysFolderMode));
+    v.Set(L"viewModeRuleCount", json::Value::MakeInt(s.viewModeRuleCount));
+    json::Value vmRules = json::Value::MakeArray();
+    for (const std::wstring& r : s.viewModeRules) vmRules.arr.push_back(Str(r));
+    v.Set(L"viewModeRules", vmRules);
+
     // ---- 可写状态的回读（见 StateSnapshot 的注释：能改就必须能读）----
     // 这几个字段各自对应一条命令，只有写没有读时调用方无法确认改没改成。
     v.Set(L"sortMode", json::Value::MakeInt(s.sortMode));
@@ -123,8 +131,9 @@ std::wstring StateToJson(const StateSnapshot& s) {
 
     // ---- AI 面板可见性（ai.panel.toggle 的回读面）----
     v.Set(L"aiPanelVisible", json::Value::MakeBool(s.aiPanelVisible));
-    // 键位覆盖表（hotkey.* 的回读面）：断言只核对"改没改"（$changed/$unchanged），
-    // 内容照实输出 —— 调用方对比两次快照就能看出绑了什么。
+    // 键位表（hotkey.* 的回读面）：断言只核对"改没改"（$changed/$unchanged），
+    // 内容照实输出 —— 调用方对比两次快照就能看出绑了什么。来源是 data/keymap.json
+    // （改键即改写它），不再有第二份覆盖表。
     {
         json::Value hk = json::Value::MakeObject();
         for (const auto& [setting, key] : s.hotkeyOverrides)

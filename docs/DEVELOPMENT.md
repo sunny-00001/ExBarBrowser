@@ -184,12 +184,14 @@ python tools/reclaim.py --apply --min-age 60   # 放宽"还在写"的保护窗�
 > 确实需要给某个窗口喂消息时，只投**非输入**消息（`WM_CLOSE` / `WM_THEMECHANGED` / `WM_APP_*`），
 > 且只用于验证 `WndProc` 分支本身，不要拿它伪造本该由命令总线产生的业务动作。
 
-**一条命令跑全部单测（推荐）**：
+**按需单项跑测试（推荐）**：
 
 ```bash
-bash tests/run_all.sh            # 全量单测（数量自动枚举，以实跑输出为准；末行给出通过/总数）
-bash tests/run_all.sh keymap     # 只跑名字含 keymap 的
+bash tests/run_all.sh keymap     # 只跑名字含 keymap 的（改哪块跑哪块）
+bash tests/run_all.sh            # 全量（测试集已过时、结论不可信，一般不跑）
 ```
+
+> 这套单测已过时，验证改动以「`build.sh --out` 编译通过 + 三个静态检查（`check_components.py` / `check_commands.py` / `check_ai_meta.py`）」为准；确需验证某模块逻辑时才按过滤名单项跑，**不要每次修改都跑全量**。
 
 **用结构化通道操作/验证程序（不用鼠标、不改持久设置）**：
 

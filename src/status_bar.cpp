@@ -417,10 +417,10 @@ int StatusBar::HitSegment(int x, int y) const {
 }
 
 void StatusBar::Paint(HWND h) {
-    ui::PaintBuffered(h, theme_->bar, [&](HDC mem, const RECT& rc) {
+    ui::PaintBuffered(h, BarBackgroundFill(*theme_), [&](HDC mem, const RECT& rc) {
         const int gap = theme_->S(4);
         for (const auto& l : layout_) {
-            if (l.seg == hoverSeg_) FillRect(mem, &l.rc, theme_->brHover);
+            if (l.seg == hoverSeg_) ui::FillRound(mem, l.rc, theme_->hover, theme_->radiusBtn());
             int x = l.rc.left;
             if (l.icon.slot > 0) {
                 RECT gr{x, l.rc.top, x + l.icon.slot, l.rc.bottom};

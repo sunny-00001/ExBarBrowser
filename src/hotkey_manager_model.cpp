@@ -84,6 +84,21 @@ void HotkeyManager::RebuildRows() {
         rows_.push_back(std::move(row));
     }
 
+    // ---- 鼠标规则行（第三张表）----
+    // 从 MouseRules 单例投影，与键盘行同住 rows_，靠 Row::mouse 区分。
+    // 【为什么不另开一个 vector】筛选/搜索/排序/详情面板全部读 rows_ + view_
+    // 这一套；另开一套就得把 Refilter/Matches/绘制全部分叉成两份，必然漂移。
+    for (const BindingRow& r : router_->BuildMouseRows()) {
+        Row row;
+        row.src = r;
+        row.mouse = true;
+        row.keyText = r.key;   // 手势摘要："文件空白 + Ctrl+ 左键 单击"
+        row.custom = !r.mouseBuiltin;
+        if (!r.implemented) row.status = kUnimplemented;
+        else row.status = kOk;
+        rows_.push_back(std::move(row));
+    }
+
     // 冲突对方：同一组合键还被谁绑了。
     //
     // 【为什么要给出名字而不是一个 bool】"冲突"这一列只说明"有问题"，
@@ -133,28 +148,54 @@ void HotkeyManager::RebuildRows() {
     }
 }
 
+// 判断一行是否属于当前表：三态的唯一判据。
+// keyboard 行（!sequence && !mouse）、序列行、鼠标行三选一。
+bool HotkeyManager::RowInCurrentTable(const Row& r) const {
+    switch (tableType_) {
+    case kTypeChord: return !r.sequence && !r.mouse;
+    case kTypeSeq:   return r.sequence;
+    case kTypeMouse: return r.mouse;
+    }
+    return false;
+}
+
 void HotkeyManager::RebuildGroups() {
     groups_.clear();
-    // 筛选项跟着**当前表**长，不再有"组合键 / 序列键"这两项 —— 切表是工具栏上
-    // 的两颗开关（SetTableType），左栏只负责"在当前表里筛"。
+    // 筛选项跟着**当前表**长，不再有"组合键 / 序列键 / 鼠标"这两/三项 ——
+    // 切表是工具栏上的开关（SetTableType），左栏只负责"在当前表里筛"。
     //
-    // 【为什么筛选项也要分表】"已自定义 / 有冲突"是覆盖表的概念，序列键整表只读、
-    // 没有覆盖项也没有冲突分级。以前这两项在序列表里恒为 0，点进去是一张空表 ——
-    // 那是把"这张表没有这个维度"错说成"这一类一条都没有"。
+    // 【为什么筛选项也要分表】"已自定义 / 有冲突"是组合键表的概念（判断依据是
+    // 当前值与出厂值不同），序列键整表只读、没有"我改过"也没有冲突分级。以前这两项
+    // 在序列表里恒为 0，点进去是一张空表 —— 那是把"这张表没有这个维度"错说成
+    // "这一类一条都没有"。鼠标表有"我加的规则"（= 非内置），但没有冲突分级。
     const bool seq = (tableType_ == kTypeSeq);
+    const bool mouse = (tableType_ == kTypeMouse);
     int tableTotal = 0;
     for (const Row& r : rows_)
-        if (r.sequence == seq) ++tableTotal;
+        if (RowInCurrentTable(r)) ++tableTotal;
     groups_.push_back({L"all", L"全部", ico::IconId::ListView, tableTotal, 0});
     if (!seq) {
-        groups_.push_back({L"custom", L"已自定义", ico::IconId::Edit, totalCustom_, 0});
-        groups_.push_back({L"conflict", L"有冲突", ico::IconId::Lock, totalConflict_, 0});
+        // 计数按**当前表**现算，不用成员里的合计（那个合计是三张表的，
+        // 直接拿它会让"已自定义 12"里混进鼠标表新增的规则）。
+        int nCustom = 0, nConflict = 0, nDisabled = 0;
+        for (const Row& r : rows_) {
+            if (!RowInCurrentTable(r)) continue;
+            if (r.custom || r.unbound) ++nCustom;
+            if (r.status == kConflict) ++nConflict;
+            if (r.unbound) ++nDisabled;
+        }
+        groups_.push_back({L"custom", mouse ? L"我加的规则" : L"已自定义",
+                           ico::IconId::Edit, nCustom, 0});
+        if (!mouse) {
+            groups_.push_back({L"disabled", L"已禁用", ico::IconId::Close, nDisabled, 0});
+            groups_.push_back({L"conflict", L"有冲突", ico::IconId::Lock, nConflict, 0});
+        }
     }
 
     // 范围：按**当前表**实际出现的值收集，再按固定顺序排。
     std::vector<std::wstring> names;
     for (const Row& r : rows_) {
-        if (r.sequence != seq) continue;
+        if (!RowInCurrentTable(r)) continue;
         if (std::find(names.begin(), names.end(), r.src.scope) == names.end())
             names.push_back(r.src.scope);
     }
@@ -165,7 +206,7 @@ void HotkeyManager::RebuildGroups() {
     for (const std::wstring& n : names) {
         int total = 0;
         for (const Row& r : rows_)
-            if (r.sequence == seq && r.src.scope == n) ++total;
+            if (RowInCurrentTable(r) && r.src.scope == n) ++total;
         if (total == 0) continue;   // 空组不进左栏（点进去什么都没有）
         groups_.push_back({L"scope:" + n, n, ScopeIcon(n), total, 0});
     }
@@ -181,23 +222,70 @@ bool HotkeyManager::Matches(const Row& r) const {
 }
 
 void HotkeyManager::Refilter() {
+    // ---- 先算各组命中数（与 group_ 无关）----
+    // 左栏要不要显示某一组，取决于它在当前搜索词下有没有命中。这一步必须在
+    // 决定"哪些组可见"之前做完：先定组再数，会把刚被隐藏的组算进"全部"。
+    for (Group& g : groups_) {
+        int hits = 0;
+        for (const Row& r : rows_) {
+            // 表过滤必须在最前：否则"全部"的命中数会把另一张表的行也算进来，
+            // 界面显示"命中 12"而列表只有 5 条 —— 用户会以为搜索漏了行。
+            if (!RowInCurrentTable(r)) continue;
+            if (!Matches(r)) continue;
+            bool inGroup = false;
+            if (g.id == L"all") {
+                inGroup = true;
+            } else if (g.id == L"custom") {
+                inGroup = r.custom || r.unbound;
+            } else if (g.id == L"disabled") {
+                inGroup = r.unbound;
+            } else if (g.id == L"conflict") {
+                inGroup = r.status == kConflict;
+            } else if (str::IStartsWith(g.id, L"scope:")) {
+                inGroup = r.src.scope == g.id.substr(6);
+            }
+            if (inGroup) ++hits;
+        }
+        g.hits = hits;
+    }
+
+    // ---- 左栏随搜索收敛：0 命中的组不显示 ----
+    // "全部"永远留着：一条都没搜到时它显示 0/N，用户才知道是"没搜到"而不是
+    // "筛选器坏了"。groups_ 保持全量，清词后 visibleGroups_ 原样恢复。
+    visibleGroups_.clear();
+    for (size_t gi = 0; gi < groups_.size(); ++gi) {
+        const Group& g = groups_[gi];
+        if (query_.empty() || g.hits > 0 || g.id == L"all")
+            visibleGroups_.push_back(static_cast<int>(gi));
+    }
+    // 当前组被收敛掉 → 自动回到"全部"，让命中结果浮出来。不这么做的话，
+    // 左栏看不到当前组、中栏却还是它筛过的结果，两边像来自两份数据。
+    if (!visibleGroups_.empty()) {
+        bool currentVisible = false;
+        for (int gi : visibleGroups_) {
+            if (groups_[static_cast<size_t>(gi)].id == group_) { currentVisible = true; break; }
+        }
+        if (!currentVisible) group_ = L"all";
+    }
+
     view_.clear();
     for (int i = 0; i < static_cast<int>(rows_.size()); ++i) {
         const Row& r = rows_[static_cast<size_t>(i)];
-        // 第一道筛：当前表类型。组合键与序列键是两张表，永不混排。
+        // 第一道筛：当前表类型。三张表永不混排，判据统一走 RowInCurrentTable。
         //
-        // 【为什么不做成"一张表 + 沉底"】沉底只是排序，两类东西仍共用同一个
+        // 【为什么不做成"一张表 + 沉底"】沉底只是排序，几类东西仍共用同一个
         // 滚动区与同一个表头 —— 用户滚到一半会突然发现"下面这半截全是灰的、
         // 点了没反应"。分表之后，每张表的每一行都可编辑（序列表则整表只读且
         // 明说），工具栏的启用态也就不会整片发灰。
-        const bool isSeq = r.sequence;
-        if ((tableType_ == kTypeSeq) != isSeq) continue;
+        if (!RowInCurrentTable(r)) continue;
 
         bool inGroup = false;
         if (group_ == L"all") {
             inGroup = true;
         } else if (group_ == L"custom") {
             inGroup = r.custom || r.unbound;
+        } else if (group_ == L"disabled") {
+            inGroup = r.unbound;
         } else if (group_ == L"conflict") {
             inGroup = r.status == kConflict;
         } else if (str::IStartsWith(group_, L"scope:")) {
@@ -236,30 +324,6 @@ void HotkeyManager::Refilter() {
         return asc ? (cmp < 0) : (cmp > 0);
     });
 
-    // 各组命中数（左栏的 "12/34" 用它）。搜索时显示"命中/总数"，
-    // 用户才知道"是这一组没有，还是我搜错了"。
-    for (Group& g : groups_) {
-        int hits = 0;
-        for (const Row& r : rows_) {
-            // 表过滤必须在最前：否则"全部"的命中数会把另一张表的行也算进来，
-            // 界面显示"命中 12"而列表只有 5 条 —— 用户会以为搜索漏了行。
-            if (r.sequence != (tableType_ == kTypeSeq)) continue;
-            if (!Matches(r)) continue;
-            bool inGroup = false;
-            if (g.id == L"all") {
-                inGroup = true;
-            } else if (g.id == L"custom") {
-                inGroup = r.custom || r.unbound;
-            } else if (g.id == L"conflict") {
-                inGroup = r.status == kConflict;
-            } else if (str::IStartsWith(g.id, L"scope:")) {
-                inGroup = r.src.scope == g.id.substr(6);
-            }
-            if (inGroup) ++hits;
-        }
-        g.hits = hits;
-    }
-
     // 选中项被筛掉了：跟到第一条可见行（VS Code 同款）。
     // 不跟的话，右栏继续显示一条"已经不在列表里"的详情 —— 用户会以为
     // 列表和详情不是同一份数据。
@@ -272,12 +336,18 @@ void HotkeyManager::Refilter() {
     }
     if (rowLayout_.size() != view_.size()) rowLayout_.assign(view_.size(), RowLayout{});
     scroll_ = 0;
+    // 选中项可能被 Refilter 改了（筛掉后跟到第一条），右栏表单要跟着换。
+    SyncDetailEdits();
 }
 
 const HotkeyManager::Row* HotkeyManager::Selected() const {
     if (selSetting_.empty()) return nullptr;
+    return FindRow(selSetting_);
+}
+
+const HotkeyManager::Row* HotkeyManager::FindRow(const std::wstring& setting) const {
     for (const Row& r : rows_)
-        if (r.src.setting == selSetting_) return &r;
+        if (r.src.setting == setting) return &r;
     return nullptr;
 }
 
@@ -295,6 +365,7 @@ void HotkeyManager::SelectViewIndex(int vi) {
     selSetting_ = rows_[static_cast<size_t>(view_[static_cast<size_t>(vi)])].src.setting;
     anchorView_ = vi;
     EnsureVisible(vi);
+    SyncDetailEdits();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 

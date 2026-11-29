@@ -116,6 +116,7 @@ void ResizeToFit(PopupState* st) {
     if (y < mi.rcWork.top) y = mi.rcWork.top;
     SetWindowPos(st->self, nullptr, wr.left, y, w, newH, SWP_NOZORDER | SWP_NOACTIVATE);
     SetWindowPos(st->list, nullptr, 1, 1, w - 2, newH - 2, SWP_NOZORDER | SWP_NOACTIVATE);
+    ApplyPopupRegion(st);   // 尺寸变了，region 跟着重套，圆角始终贴边
     InvalidateRect(st->self, nullptr, FALSE);
 }
 
@@ -149,4 +150,68 @@ void ToggleExpand(PopupState* st, int vi) {
     st->tree[static_cast<size_t>(ni)].expanded = !st->tree[static_cast<size_t>(ni)].expanded;
     st->curSel = -1;                        // 鼠标接管键盘焦点
     RebuildTree(st);
+}
+
+// ---------------------------------------------------------------- 平铺模式：折叠段
+//
+// 与上面的树展开是同一件事的两种数据源：树展开改的是 TreeNode::expanded，
+// 折叠段改的是宿主经 onToggle 交回来的**整表行**。共同点是"重填 ListBox + 重算
+// 尺寸 + 不关窗口"，所以两边都走各自的一份 Rebuild，别指望合并。
+
+void RebuildFlatRows(PopupState* st) {
+    if (!st->ownsRows) return;
+    const int topIdx = static_cast<int>(SendMessageW(st->list, LB_GETTOPINDEX, 0, 0));
+    SendMessageW(st->list, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(st->list, LB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < st->rowsOwned.size(); ++i) {
+        LRESULT id = SendMessageW(st->list, LB_ADDSTRING, 0,
+                                  reinterpret_cast<LPARAM>(st->rowsOwned[i].label.c_str()));
+        if (id >= 0) {
+            SendMessageW(st->list, LB_SETITEMDATA, static_cast<WPARAM>(id),
+                         static_cast<LPARAM>(i));
+            SendMessageW(st->list, LB_SETITEMHEIGHT, static_cast<WPARAM>(id),
+                         RowHeight(st, static_cast<int>(i)));
+        }
+    }
+    SendMessageW(st->list, WM_SETREDRAW, TRUE, 0);
+    SendMessageW(st->list, LB_SETTOPINDEX, static_cast<WPARAM>(topIdx), 0);
+
+    // 【宽度只许变宽，不许缩】折叠段展开后子行带缩进，可能比父菜单更宽；
+    // 缩回去时保持原宽，菜单不会在用户眼前"抽一下"。宽度算出来若超过屏幕右缘，
+    // 整体左移而不是截断（截断会把文案变成省略号，等于没展开）。
+    const int newW = PopupMeasureWidth(st->owner, *st->theme, &st->rowsOwned, nullptr,
+                                       st->iconS, false, 0);
+    RECT wr{};
+    GetWindowRect(st->self, &wr);
+    const int curW = static_cast<int>(wr.right - wr.left);
+    if (newW > curW) {
+        HMONITOR mon = MonitorFromWindow(st->self, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(mon, &mi);
+        int x = static_cast<int>(wr.left);
+        if (x + newW > mi.rcWork.right) x = static_cast<int>(mi.rcWork.right) - newW;
+        if (x < mi.rcWork.left) x = static_cast<int>(mi.rcWork.left);
+        SetWindowPos(st->self, nullptr, x, wr.top, newW, wr.bottom - wr.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    ResizeToFit(st);   // 高度随行数变，region 也在里面重套
+    RefreshHot(st, st->list);
+    InvalidateRect(st->list, nullptr, FALSE);
+}
+
+void ToggleFlatExpand(PopupState* st, int row) {
+    if (st->treeMode || !st->expand.onToggle) return;
+    if (row < 0 || row >= static_cast<int>(st->rows->size())) return;
+    if (!(*st->rows)[static_cast<size_t>(row)].expandable) return;
+    std::vector<PopupRow> next;
+    if (!st->expand.onToggle(row, &next)) return;
+    if (next.empty()) return;   // 全空 = 宿主出错，宁可不动
+    st->rowsOwned = std::move(next);
+    st->rows = &st->rowsOwned;
+    // 行数变了，旧的行号既不能当选中也不能当 hover —— 留着会高亮到别人身上。
+    st->curSel = -1;
+    st->hot = -1;
+    st->hotExpander = -1;
+    RebuildFlatRows(st);
 }

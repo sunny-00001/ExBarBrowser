@@ -20,6 +20,12 @@ struct UiPalette {
     COLORREF text, hover, pressed, disabled, separator;      // 栏基础色
     COLORREF editBg, editBorder;                             // 编辑框底/边框
     COLORREF listBg, listSelBg, listHotBg;                   // 下拉列表底/选中/悬停
+    // 文件列表**表头列**的悬停底。刻意与 listHotBg / listSelBg 分开取一个名字：
+    // Explorer 的列头悬停浅色是淡蓝、深色是灰，两档来自**两个不同的现有令牌**
+    // （浅 listSelBg / 深 listHotBg）。以前这个选择写在绘制代码里
+    // （`theme.dark ? listHot : listSel`），等于让人肉记两档 —— 再来一处要画
+    // 列头悬停就得把同样的三元表达式再抄一遍。取值与上面两者相同，只是收口。
+    COLORREF headerHover;
     COLORREF chevron;                                        // 面包屑展开箭头
     COLORREF accent, dimText;                                // 强调色 / 次要文字
     COLORREF inert;                                          // 列表里"次要一行"的字（命令 id / 分组）
@@ -28,6 +34,14 @@ struct UiPalette {
     // 弹层这一行要"整行实心"才看得出选中的是哪一行 —— 参考图里就是铺满的蓝。
     COLORREF selSolidBg, selSolidFg;
     COLORREF panelBorder;                                    // 浮层外框 1px
+    // **非激活标签的底色**（斜切标签样式用）。经典圆角样式的非激活标签是
+    // 透出栏底的（不填），斜切样式则必须有一层浅灰底 —— 目标图里非激活标签
+    // 就是 #DCE1E7 这一档浅灰蓝，激活标签是纯白。
+    //
+    // 为什么单独一个令牌而不是复用 hover / editBg：那两个是"悬停底"和"输入框底"，
+    // 语义都不是"标签底"；借用会让标签在别的栏 hover 时串色。深浅两档各自取值，
+    // 悬停态仍用 hover（比它亮一档）。
+    COLORREF tabFill;
     // 设置对话框用的四档"底"。它们与列表色是**不同的东西**：
     //   panelBg  右栏（说明面板）的底 —— 与中栏内容区有可见分界，否则三栏看着是两块
     //   softSel  强调色的淡化底 —— 左栏当前分类 / 下拉当前项
@@ -64,6 +78,8 @@ inline const UiPalette& PaletteFor(bool dark) {
         .disabled = 0xB0B0B0,   .separator = 0xD0D0D0,
         .editBg = 0xFFFFFF,     .editBorder = 0xC8C8C8,
         .listBg = 0xFFFFFF,     .listSelBg = RGB(204, 232, 255), .listHotBg = 0xE8E8E8,
+        // 列头悬停：浅色 explorer 用淡蓝（与 listSelBg 同值）。
+        .headerHover = RGB(204, 232, 255),
         .chevron = 0x666666,
         .accent = RGB(0, 120, 215), .dimText = 0x606060,
         // 列表次要字比 dimText 更淡 —— 它与主信息（描述）同屏出现，
@@ -72,6 +88,9 @@ inline const UiPalette& PaletteFor(bool dark) {
         // 实心强调选中：与系统强调色同源（Win11 浅色下的选中行就是这抹蓝）。
         .selSolidBg = RGB(0, 120, 215), .selSolidFg = 0xFFFFFF,
         .panelBorder = 0xA0A0A0,
+        // 非激活标签底：目标图实测 #DCE1E7（浅灰蓝）。悬停态用 hover（0xE5E5E5），
+        // 比它亮一档；激活态用纯白（viewBg）。
+        .tabFill = RGB(220, 225, 231),
         // 设置对话框四档底（浅色）：右栏比内容区略亮一点以示"这是说明区"；
         // softSel 比 wash 浓一档（左栏是页签，页签的选中要更硬）。
         .panelBg = 0xFBFBFC, .softSel = RGB(204, 232, 255),
@@ -92,6 +111,8 @@ inline const UiPalette& PaletteFor(bool dark) {
         .disabled = 0x606060,   .separator = 0x3F3F3F,
         .editBg = 0x2A2A2A,     .editBorder = 0x555555,
         .listBg = 0x202020,     .listSelBg = RGB(76, 159, 255),  .listHotBg = 0x353535,
+        // 列头悬停：深色 explorer 用灰（与 listHotBg 同值），不跟强调色。
+        .headerHover = 0x353535,
         .chevron = 0xBBBBBB,
         .accent = RGB(76, 160, 255), .dimText = 0x9A9A9A,
         .inert = 0x8A8A8A,
@@ -99,6 +120,9 @@ inline const UiPalette& PaletteFor(bool dark) {
         // 只有 2.9:1 的对比度，读不清（Windows 11 深色同样是黑字）。
         .selSolidBg = RGB(76, 160, 255), .selSolidFg = 0x000000,
         .panelBorder = 0x3F3F3F,
+        // 深色下的非激活标签底：比栏底（0x191919）亮一档，比悬停底（0x3A3A3A）
+        // 暗一档 —— 深浅两套的层级关系一致（底 < 标签 < 悬停 < 激活）。
+        .tabFill = 0x2A2A2A,
         // 深色下的四档底：说明区比内容区略深（浅色下是略亮 —— 深浅两套的"分界"
         // 方向相反，但目的一样：让右栏看得出是另一块区域）。
         .panelBg = 0x1E1E1E, .softSel = RGB(31, 62, 92),

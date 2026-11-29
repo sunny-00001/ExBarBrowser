@@ -77,10 +77,36 @@ def constant(path, name):
     return int(m.group(1)) if m else None
 
 
+def namespace_constants():
+    """命名空间里的字符串常量 → 值。
+
+    为什么需要：默认值表达式可能写成 `tabshape::kClassic` 这种**带命名空间**的
+    形式（常量定义在 tab_shape.h 的 namespace tabshape 里）。以前脚本只认裸
+    名字与 `L"..."` 字面量，于是遇到这种写法就报"无法解析源码默认值" ——
+    门禁红着，而实际出厂值是对的。这属于**门禁自身的能力缺口**，不是配置漂移。
+
+    扫 src/*.h 的 `namespace X { ... }` 块里 `constexpr const wchar_t* NAME = L"..."`。
+    """
+    out = {}
+    pat = re.compile(
+        r"namespace\s+([A-Za-z_]\w*)\s*\{(.*?)\n\}", re.S)
+    cpat = re.compile(
+        r"constexpr\s+const\s+wchar_t\s*\*\s*([A-Za-z_]\w*)\s*=\s*L\"([^\"]*)\"")
+    for h in SRC.glob("*.h"):
+        text = read(h)
+        for m in pat.finditer(text):
+            ns, body = m.group(1), m.group(2)
+            for c in cpat.finditer(body):
+                out["%s::%s" % (ns, c.group(1))] = c.group(2)
+                # 裸名也收一份：同一常量可能被不同成员直接引用
+                out.setdefault(c.group(1), c.group(2))
+    return out
+
+
 FAIL = object()  # 解析失败哨兵：不能用 False，因为它本身是合法默认值
 
 
-def eval_default(expr, defaults, consts):
+def eval_default(expr, defaults, consts, ns_consts=None):
     """把 C++ 默认值表达式转成 Python 值；无法解析返回 FAIL。"""
     e = expr.strip()
     if e == "true":
@@ -94,10 +120,13 @@ def eval_default(expr, defaults, consts):
         return m.group(1)
     if e in consts:
         return consts[e]
+    # 命名空间常量：tabshape::kClassic → "classic"
+    if ns_consts and e in ns_consts:
+        return ns_consts[e]
     # 嵌套成员：s_.viewPrefs.systemFolderMode → 取末段
     tail = e.split(".")[-1]
     if tail in defaults:
-        return eval_default(defaults[tail], defaults, consts)
+        return eval_default(defaults[tail], defaults, consts, ns_consts)
     return FAIL
 
 
@@ -116,6 +145,7 @@ def main():
         "kNavPaneWidthDefault": constant(SRC / "layout_limits.h", "kNavPaneWidthDefault"),
         "kAiPanelWidthDefault": constant(SRC / "layout_limits.h", "kAiPanelWidthDefault"),
     }
+    ns_consts = namespace_constants()
     factory = factory_settings()
 
     errs = []
@@ -147,7 +177,7 @@ def main():
             if expr is None:
                 unresolved.append("%s (%s)" % (key, member))
                 continue
-            want = eval_default(expr, defaults, consts)
+            want = eval_default(expr, defaults, consts, ns_consts)
         if want is FAIL:
             unresolved.append("%s (%s = %s)" % (key, member, expr))
             continue

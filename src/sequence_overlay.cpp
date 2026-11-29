@@ -5,6 +5,7 @@
 #include "identity.h"
 #include "log.h"
 #include "platform_win.h"
+#include "ui_draw.h"
 
 namespace {
 
@@ -297,6 +298,13 @@ void SequenceOverlay::Resize() {
     height_ = h;
     const POINT pos = AnchorPos(owner_, w, h);
     SetWindowPos(hwnd_, HWND_TOPMOST, pos.x, pos.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // 整窗按圆角裁剪；描边外的四角会被列表/输入区绘制填回去。
+    ui::ApplyRoundRegion(hwnd_, w, h, theme_->radiusPopup());
+    // 每次 Resize 都重设：框延伸的 cyTopHeight 取的是当前客户区高度。
+    // 深色登记必须先于材质：DWM 依此决定材质深浅，漏登记会把弹层判成浅色窗。
+    ApplyDarkTitleBar(hwnd_, theme_->dark);
+    AllowDarkForWindow(hwnd_, theme_->dark);
+    ApplyBackdrop(hwnd_, CurrentBackdropKind(), theme_->dark);
 }
 
 // 输入区在列表正下方、贴窗口底边；高度与 Resize 的 bufH 同源。

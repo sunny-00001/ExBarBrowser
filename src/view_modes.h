@@ -75,14 +75,30 @@ inline int ZoomIconPx(int px, int steps) {
 // 从 shell 现读的 (FVM, iconPx) 反查档位下标（D2：视图菜单打勾跟真实状态同步）。
 // FVM_THUMBNAIL 一档被 3 个下标共用，必须按 iconPx 精确匹配；返回的图标像素
 // 会被 DPI 缩放，所以用"最接近的档位"而不是严格相等。找不到返回 -1（未知）。
+//
+// 【为什么 FVM_THUMBNAIL 与 FVM_ICON 必须算同一族】实测 SetViewModeAndIconSize
+// (FVM_THUMBNAIL, 256) 之后 GetViewModeAndIconSize 回读的是 **(FVM_ICON, 256)**
+// ——shell 把两者当成同一个"图标网格"，只是尺寸不同（日志原文：
+// `[view] set 5/256 -> 1/256`）。若按 fvm 严格相等匹配，表里唯一的 FVM_ICON
+// 是下标 3（16px 小图标），于是 256px 的超大图标被判成小图标 ⇒ 视图菜单打勾
+// 错位、"跟随系统默认"的目录被自绘层画成 16px（与 shell 的 256px 打架）。
 inline int ModeIndexFor(int fvm, int iconPx) {
+    // 两者都是"图标网格"族：尺寸决定具体档位，fvm 值不可靠。
+    const auto iconGrid = [](int v) { return v == FVM_THUMBNAIL || v == FVM_ICON; };
+    const auto sameFamily = [&](int a, int b) {
+        return a == b || (iconGrid(a) && iconGrid(b));
+    };
     int best = -1;
     int bestDelta = -1;
     for (int i = 0; i < kCount; ++i) {
-        if (kModes[i].fvm != fvm) continue;
+        if (!sameFamily(kModes[i].fvm, fvm)) continue;
         const int delta = kModes[i].icon > iconPx ? kModes[i].icon - iconPx
                                                   : iconPx - kModes[i].icon;
-        if (best < 0 || delta < bestDelta) {
+        // 并列（例如 iconPx=72 距 96 与 48 各差 24）时取**较小档**：缩放是
+        // 从大往小越过中点的，用户看到 72px 时更接近"已经缩到中图标"。
+        // 取先者会让 72px 判成大图标，导航栏菜单打勾与实际档位分叉。
+        if (best < 0 || delta < bestDelta ||
+            (delta == bestDelta && kModes[i].icon < kModes[best].icon)) {
             best = i;
             bestDelta = delta;
         }

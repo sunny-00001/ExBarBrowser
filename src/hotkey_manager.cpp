@@ -11,6 +11,7 @@
 
 #include <algorithm>
 
+#include "centered_edit.h"
 #include "config.h"
 #include "platform_win.h"
 #include "settings_bounds.h"
@@ -53,22 +54,45 @@ bool HotkeyManager::Create(HWND owner, const Theme& theme, InputRouter& router) 
 
     ApplyDarkTitleBar(hwnd_, theme.dark);
     AllowDarkForWindow(hwnd_, theme.dark);
+    ApplyBackdrop(hwnd_, CurrentBackdropKind(), theme.dark);  // 深色全客户区延伸；低版本静默降级
 
     // 搜索框是真 EDIT（有输入法、撤销、Ctrl+A）—— 自绘的假输入框这些都没有。
-    searchEdit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0,
-                                  10, 10, hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    // 与地址框/设置对话框共用 ui::edit：ES_MULTILINE + EM_SETRECT 才能把文字行
+    // 精确放在内腔垂直正中；单行 EDIT 的文字恒贴客户区顶，怎么挪窗口都会
+    // "上紧下松"（用户报的"文字与边框上下不对齐"就是它）。Enter/Esc/Tab
+    // 由 SearchSub 拦下，不会变成多行 EDIT 的换行/制表符。
+    searchEdit_ = ui::edit::Create(hwnd_, theme);
     if (searchEdit_) {
-        SendMessageW(searchEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(theme.font), TRUE);
-        // 原生 EDIT 自己不会跟深色主题走（它画的是系统白底），必须显式套 SubApp。
-        win::ThemeControl(searchEdit_, theme.dark, L"CFD");
+        ui::edit::ApplyTheme(searchEdit_, theme.dark);
         SetWindowTextW(searchEdit_, kSearchPlaceholder);
+        ShowWindow(searchEdit_, SW_SHOW);
         SetWindowSubclass(searchEdit_, SearchSub, 1, reinterpret_cast<DWORD_PTR>(this));
+    }
+
+    // 右栏三块表单字段也是真 EDIT：命令可键入跳转 / 点 ⌄ 弹列表，范围可键入
+    // 筛选，键位可键入绑定。subclass 的 uId 区分三者的回车目的地（见 DetailEditSub）。
+    // 三个字段都不设 ES_READONLY：只读字段既不能改，也让人以为不能复制或点开，
+    // 在这里没有意义。
+    cmdEdit_ = ui::edit::Create(hwnd_, theme);
+    scopeEdit_ = ui::edit::Create(hwnd_, theme);
+    keyEdit_ = ui::edit::Create(hwnd_, theme);
+    HWND detailEdits[] = {cmdEdit_, scopeEdit_, keyEdit_};
+    for (int i = 0; i < 3; ++i) {
+        if (!detailEdits[i]) continue;
+        // 【不能只靠 WM_CTLCOLOREDIT】那只是背景/文字色；控件自身的深色视觉样式
+        // （光标、选中高亮、边框）由 ThemeControl(CFD) 决定。漏掉它，深色主题下
+        // 三个字段仍是系统浅色控件 —— 用户报的"编辑框没有适配主题"就是它。
+        ui::edit::ApplyTheme(detailEdits[i], theme.dark);
+        ShowWindow(detailEdits[i], SW_SHOW);
+        SetWindowSubclass(detailEdits[i], DetailEditSub, static_cast<UINT_PTR>(i + 1),
+                          reinterpret_cast<DWORD_PTR>(this));
     }
 
     RebuildRows();
     RebuildGroups();
     Refilter();
     Layout();
+    SyncDetailEdits();
     return true;
 }
 
@@ -88,9 +112,17 @@ void HotkeyManager::ReloadTheme() {
     if (!hwnd_ || !theme_) return;
     ApplyDarkTitleBar(hwnd_, theme_->dark);
     AllowDarkForWindow(hwnd_, theme_->dark);
+    ApplyBackdrop(hwnd_, CurrentBackdropKind(), theme_->dark);
     if (searchEdit_) {
-        SendMessageW(searchEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(theme_->font), TRUE);
-        win::ThemeControl(searchEdit_, theme_->dark, L"CFD");
+        ui::edit::SetFont(searchEdit_, theme_->font);
+        ui::edit::ApplyTheme(searchEdit_, theme_->dark);
+    }
+    // 右栏三个字段同理：字体与深色样式都要跟着主题换，不能只重绘边框。
+    HWND detailEdits[] = {cmdEdit_, scopeEdit_, keyEdit_};
+    for (HWND e : detailEdits) {
+        if (!e) continue;
+        ui::edit::SetFont(e, theme_->font);
+        ui::edit::ApplyTheme(e, theme_->dark);
     }
     // 字体换了 → 行高与键位芯片的宽度都可能变，必须重排，不能只重绘。
     Layout();
@@ -99,6 +131,10 @@ void HotkeyManager::ReloadTheme() {
 
 void HotkeyManager::OnKeymapChangedExternally() {
     if (!hwnd_) return;
+    // 外部（AI / 命令面板）改过键位，撤销栈里记的旧值可能已经被覆盖 ——
+    // 此时按 Ctrl+Z 会把外部改动静默改回去。宁可丢掉撤销历史，也不说谎。
+    undo_.clear();
+    redo_.clear();
     RebuildRows();
     RebuildGroups();
     Refilter();
@@ -129,12 +165,16 @@ LRESULT HotkeyManager::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND:
         return 1;   // 全部自绘（ui::PaintBuffered 已经铺过底）
     case WM_CTLCOLOREDIT: {
-        // 不处理这条消息，搜索框就是系统白底 —— 浅色主题下从灰底框里凸出来一块白。
+        // 不处理这条消息，所有 EDIT 都是系统白底 —— 浅色主题下从灰底框里
+        // 凸出三块白。四个 EDIT 共用同一份底色（win::ApplyCtlBackground），
+        // 但文字颜色不同：搜索框在占位态用 sub（灰），右栏字段永远是 text
+        // （否则占位态时命令/键位字段会一起变灰，看起来像"没内容"）。
         if (!theme_) break;
         HDC dc = reinterpret_cast<HDC>(w);
-        SetBkColor(dc, theme_->barAlt);
-        SetTextColor(dc, searchPlaceholder_ ? theme_->sub : theme_->text);
-        return theme_->brBarAlt ? reinterpret_cast<LRESULT>(theme_->brBarAlt) : 0;
+        const bool search = (reinterpret_cast<HWND>(l) == searchEdit_);
+        SetTextColor(dc, (search && searchPlaceholder_) ? theme_->sub : theme_->text);
+        return reinterpret_cast<LRESULT>(
+            win::ApplyCtlBackground(dc, *theme_, win::CtlBacking::kField));
     }
     case WM_PAINT:
         Paint(h);
@@ -196,18 +236,9 @@ LRESULT HotkeyManager::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
             hoverSort_ = sortHd;
             InvalidateRect(h, nullptr, FALSE);
         }
-        // 工具栏按钮的悬停提示落到状态栏 —— 按钮上写不下的解释放这里，
-        // 而不是做成 tooltip 弹窗（弹窗会挡住按钮本身）。
-        if (tool != kToolNone) {
-            int n = 0;
-            const ToolButton* items = ToolbarItems(&n);
-            for (int i = 0; i < n; ++i) {
-                if (items[i].id == tool && items[i].tip && *items[i].tip) {
-                    if (status_ != items[i].tip) SetStatus(items[i].tip);
-                    break;
-                }
-            }
-        }
+        // 悬停解释走 ui::TooltipHost 浮层（见 RebuildTooltips），不再写状态栏：
+        // 状态栏是"操作结果"的位置，被按钮解释长期占着，用户做完一步就看不到
+        // 反馈了 —— 这正是"点了没反应"的一半成因。
         if (!tracking_) {
             // 自绘控件的 hover 必须自己登记 TME_LEAVE：窗口默认收不到 WM_MOUSELEAVE。
             TRACKMOUSEEVENT tme{};
@@ -221,6 +252,9 @@ LRESULT HotkeyManager::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_MOUSELEAVE:
         tracking_ = false;
+        // 按住时把鼠标拖出窗口再松开，WM_LBUTTONUP 不会到这里 —— 不在这里
+        // 清按下态的话，按钮会一直亮着，像"卡住了"。
+        pressedTool_ = kToolNone;
         if (hoverRow_ != -1 || hoverGroup_ != -1 || hoverRecord_ || hoverTool_ != kToolNone ||
             hoverSort_ != -1) {
             hoverRow_ = -1;
@@ -231,11 +265,24 @@ LRESULT HotkeyManager::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
         // 点窗口任何空处都把焦点从搜索框收回 —— 但捕获/录制期间不能收，
         // 那两件事靠"焦点在本窗口"来收键。
         if (!capturing_ && !recording_) SetFocus(h);
+        const int tool = HitTool(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        if (tool != pressedTool_) {
+            pressedTool_ = tool;
+            InvalidateRect(h, nullptr, FALSE);
+        }
         OnClick(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        // 按下态只维持到抬起：让"点下去了"这件事在这一瞬间看得见。
+        if (pressedTool_ != kToolNone) {
+            pressedTool_ = kToolNone;
+            InvalidateRect(h, nullptr, FALSE);
+        }
         return 0;
     case WM_RBUTTONUP:
         // 用 UP 而不是 DOWN：右键按下就弹菜单会让"按下-拖走"（取消手势）失效。
@@ -299,10 +346,21 @@ LRESULT HotkeyManager::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         // 会跨窗口存活，留着它们下次打开就落在错误的行上。
         hwnd_ = nullptr;
         searchEdit_ = nullptr;
+        cmdEdit_ = scopeEdit_ = keyEdit_ = nullptr;
+        // tooltip 窗口的 owner 就是这个 hwnd，已经随它销毁；用移动赋值把对象
+        // 里的旧句柄一起清掉，否则下次 Create 时 Attach 以为窗口还在。
+        tooltips_ = ui::TooltipHost();
+        pressedTool_ = kToolNone;
+        helpVisible_ = false;
+        pendingTypedKey_.clear();
         capturing_ = false;
         recording_ = false;
         conflictPending_ = false;
         resetArmed_ = false;
+        // 撤销栈里的旧值跨会话可能早已失效（关窗期间 AI/命令面板改过键），
+        // 留着它下次打开按 Ctrl+Z 会把别人的改动静默改回去 —— 关窗即作废。
+        undo_.clear();
+        redo_.clear();
         captureSetting_.clear();
         selSetting_.clear();
         hoverRow_ = -1;
@@ -319,22 +377,41 @@ LRESULT HotkeyManager::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-// 搜索框子类：Esc 清空（空则关窗），回车把焦点交给列表。
+// 搜索框子类：Esc = 清空搜索（不是关窗口），回车把焦点交给列表。
 //
 // 【只处理键，不读控件文本】读文本 = 给控件发 WM_GETTEXT，而这条回调就挂在
 // 那个控件身上 —— 回调里再读一次就是无限递归（爆栈）。文本一律走 EN_CHANGE
 // 缓存在 searchText_ 里。
+//
+// 【占位文字不是内容】首次真实输入/粘贴之前先清掉它，否则字会插进提示词里
+// （用户报的"每次搜索都要先清理"）；退格/删除也是直接清空而不是逐字删。
+// 规则照搬设置对话框的 SearchSub，两处的搜索框行为必须一致。
 LRESULT CALLBACK HotkeyManager::SearchSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR,
                                           DWORD_PTR ref) {
     auto* self = reinterpret_cast<HotkeyManager*>(ref);
+    const bool placeholder = self && self->searchPlaceholder_;
+    const auto ClearPlaceholder = [&]() {
+        if (placeholder) { SetWindowTextW(h, L""); SendMessageW(h, EM_SETSEL, 0, 0); }
+    };
     if (self && self->hwnd_) {
-        if (m == WM_KEYDOWN) {
+        switch (m) {
+        case WM_CHAR:
+        case WM_IME_CHAR:
+        case WM_PASTE:
+            ClearPlaceholder();
+            break;
+        case WM_KILLFOCUS:
+            // 失焦且框空 → 放回占位文字（空框看起来像"坏了"）。
+            if (self->searchText_.empty()) SetWindowTextW(h, kSearchPlaceholder);
+            break;
+        case WM_KEYDOWN:
+            if (placeholder && (w == VK_BACK || w == VK_DELETE)) {
+                ClearPlaceholder();   // 删占位符 = 清空搜索，不逐字删
+                return 0;
+            }
             if (w == VK_ESCAPE) {
-                if (self->query_.empty()) {
-                    PostMessageW(self->hwnd_, WM_CLOSE, 0, 0);
-                } else {
-                    SetWindowTextW(h, L"");
-                }
+                // 搜索框里的 Esc = 清搜索，不是关窗口（那太容易误触）。
+                SetWindowTextW(h, kSearchPlaceholder);   // EN_CHANGE → 查询归零
                 return 0;
             }
             if (w == VK_RETURN) {
@@ -349,8 +426,55 @@ LRESULT CALLBACK HotkeyManager::SearchSub(HWND h, UINT m, WPARAM w, LPARAM l, UI
                 self->OnKeyDown(static_cast<UINT>(w));
                 return 0;
             }
+            if (w == VK_TAB) {
+                // 多行 EDIT 会把 Tab 写进文本；焦点交给列表，与回车同一个去向。
+                SetFocus(self->hwnd_);
+                return 0;
+            }
+            break;
+        default:
+            break;
         }
-        if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE)) return 0;   // 别响提示音
+        // 多行 EDIT 默认会把回车/制表写成字符，这里拦掉，别响提示音。
+        if (m == WM_CHAR && (w == VK_RETURN || w == VK_TAB || w == VK_ESCAPE)) return 0;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
+// 右栏三个 EDIT 的子类。uIdSubclass：1=命令(可键入跳转) 2=范围 3=键位。
+//
+// 【为什么只拦键、不在这里读文本】与 SearchSub 同理：控件上挂着本回调，
+// 回调里 WM_GETTEXT 会递归。这里只在回车时让宿主去读一次，Esc 时让宿主
+// 用 SyncDetailEdits 还原 —— 读写都只有一处。
+LRESULT CALLBACK HotkeyManager::DetailEditSub(HWND h, UINT m, WPARAM w, LPARAM l,
+                                              UINT_PTR id, DWORD_PTR ref) {
+    auto* self = reinterpret_cast<HotkeyManager*>(ref);
+    if (self && self->hwnd_) {
+        // 进字段就全选：三个字段都是"改一整段"而不是"追加一个字"。
+        if (m == WM_SETFOCUS) {
+            LRESULT r = DefSubclassProc(h, m, w, l);
+            SendMessageW(h, EM_SETSEL, 0, -1);
+            return r;
+        }
+        if (m == WM_KEYDOWN) {
+            switch (w) {
+            case VK_RETURN:
+                if (id == 1) self->CommitCommandJump();
+                else if (id == 2) self->ApplyScopeFilter();
+                else if (id == 3) self->CommitTypedKey();
+                return 0;
+            case VK_ESCAPE:
+                self->SyncDetailEdits();   // 还原成选中行的真实值
+                return 0;
+            case VK_TAB:
+                SetFocus(self->hwnd_);
+                return 0;
+            default:
+                break;
+            }
+        }
+        // 多行 EDIT 默认会把回车写成换行、Esc 响提示音 —— 一律吞掉。
+        if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE || w == VK_TAB)) return 0;
     }
     return DefSubclassProc(h, m, w, l);
 }

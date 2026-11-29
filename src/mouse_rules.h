@@ -94,6 +94,8 @@ public:
 
     // mods 精确匹配；同一组合出现多条时，后加载的（用户配置）优先
     const MouseRule* Find(int target, int button, int trigger, int mods) const;
+    // 按稳定 id（见 GestureId）定位，供管理器选中行后精确落位。
+    const MouseRule* FindById(const std::wstring& id) const;
     const std::vector<MouseRule>& all() const { return rules_; }
 
     // 规则存在性早退：Shell 视图的 UIA ElementFromPoint 是跨进程 RPC，
@@ -101,6 +103,27 @@ public:
     bool HasPointerRules(int button) const;  // single / double / hold
     bool HasWheelRules() const;
     bool HasTriggerRules(int button, int trigger) const;
+
+    // ---- 写回契约（鼠标快捷键管理视图）----
+    //
+    // 【为什么要这一层】规则原来只能手改 data/mouse.json。管理器要能编辑，
+    // 就得有"改内存表 → 写回文件"的对称入口；否则界面里改完只在本次会话有效，
+    // 重启就没了 —— 那是最不能容忍的谎。
+    // 与 keymap 的 SaveKeymap 同范式：以原文件 JSON 树为基底，保住 version /
+    // note / 未知顶层字段与用户手写顺序，只重建 rules 数组。
+    static std::wstring GestureId(int target, int button, int trigger, int mods);
+    static std::wstring GestureId(const MouseRule& r);
+
+    // 写回 rules_ 到 path。返回 false = 写盘失败，调用方必须把失败说给用户听。
+    bool Save(const std::wstring& path) const;
+
+    // 按四元组改/增/删。返回 true = 表发生变化。
+    bool AddOrReplace(const MouseRule& r);
+    // 改手势（四元组本身也变了）：先删旧再增新，原子地一次完成。
+    bool UpdateGesture(int oldTarget, int oldButton, int oldTrigger, int oldMods,
+                       const MouseRule& r);
+    bool Remove(int target, int button, int trigger, int mods);
+    void SetRules(const std::vector<MouseRule>& rules) { rules_ = rules; }
 
 private:
     std::vector<MouseRule> rules_;

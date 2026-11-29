@@ -32,8 +32,8 @@ void InputRouter::Reload() {
 
 void InputRouter::BuildBindings() {
     // 推导**本体**在 keybinding::Effective（唯一实现）：菜单行右端的快捷键文案
-    // 也读它，于是"显示的键"与"按得出来的键"同源。这里只负责喂当前配置。
-    chords_ = keybinding::Effective(keymap_, cfg_->HotkeyOverrides());
+    // 也读它，于是"显示的键"与"按得出来的键"同源。这里只负责喂当前键位表。
+    chords_ = keybinding::Effective(keymap_);
 
     // 应用内补充分配已于 2026-11-21 收编进 data/keymap.json：
     // F2 / Ctrl+L / Ctrl+Shift+1..8 现在和所有键位一样可见可配，且走同一份
@@ -73,7 +73,10 @@ bool GlobalWhileEditing(const KeyChord& c) {
     if ((c.mods & (ctrl | shift | chord::kAlt)) == (ctrl | shift)) {
         if (c.vk == VK_TAB || c.vk == 'T') return true;
     }
-    if (c.mods == 0 && c.vk == VK_F5) return true;
+    // F5 在地址编辑态归 EDIT 自己：Opus 的面包屑字段约定"编辑中按 F5 = 退出编辑
+    // 并打开最左菜单"。原来这里把它列为"编辑时也生效的全局键"，于是导航刷新
+    // 先于 WM_KEYDOWN 被消费，EDIT 永远收不到 F5（见 nav_bar_input.cpp::EditProc）。
+    // 非编辑态仍是全局刷新键，由下面的绑定表处理。
     return false;
 }
 
@@ -101,6 +104,12 @@ bool InputRouter::HandleKey(WPARAM vk, HWND focus, LPARAM keyInfo, int modsOverr
     if (focus) GetClassNameW(focus, focusClass, 32);
     const bool inEdit = inTextEntry || str::IEquals(focusClass, L"EDIT");
     const bool inTabStrip = str::IEquals(focusClass, kTabStripClass);
+    // 自绘文件列表是**唯一**自接键盘的可见层（tab 条 / 书签栏的键都在各自 WndProc 里，
+    // 但它们没有与全局热键重号的键）。见下面 Ctrl+F 的放行说明。
+    const bool inCustomList = str::IEquals(focusClass, kCustomFileListClass);
+    // 序列字母若最终没变成命令，要还回**按键当时**的焦点窗口（不是"取消时"的：
+    // 超时那 3 秒里焦点可能已经换了家）。这里逐键刷新，代价是一次赋值。
+    seqLettersFocus_ = focus;
     const bool repeat = (keyInfo & (1LL << 30)) != 0;
     if (inEdit && seq_.pending()) Cancel();
 
@@ -154,6 +163,23 @@ bool InputRouter::HandleKey(WPARAM vk, HWND focus, LPARAM keyInfo, int modsOverr
 
     // 地址框里只放行"全局组合"，其余全交给 EDIT（含裸键、Ctrl+A/C/V、Delete…）
     if (inEdit && !GlobalWhileEditing(c)) return false;
+
+    // 【自绘文件列表的本地键放行】Ctrl+F 在自绘层是"就地按名筛选"（唯一入口是
+    // custom_file_list_input.cpp::OnKeyDown 的 ctrl&&'F' 分支），但 data/keymap.json
+    // 把 Ctrl+F 全局绑给了 FocusSearch，本函数在**派发前**命中 chord 表并 return true
+    // —— 自绘层永远收不到这次 WM_KEYDOWN，那个分支等于死代码（"按了、框不弹"）。
+    //
+    // 放行而不是改键位表，理由三条：
+    //   1) 键位表是用户可配的唯一真相，为"焦点恰在自绘层"这种瞬时状态去改出厂默认，
+    //      会把配置面拖进实现细节（§13 N3 记的"换绑 Ctrl+Shift+F"即此路）。
+    //   2) FocusSearch 不会变孤儿：它另有 Ctrl+E（hotkeyFocusSearchAlt）与 q f / w s
+    //      两条序列入口；而 Ctrl+E 恰好是 Explorer 的"聚焦搜索框"，语义更准。
+    //   3) 与上面"标签栏"作用域同构：作用域只在焦点落在该组件时改变归属。
+    // 这里只放行 Ctrl+F 这一个组合：Delete / F2 / Ctrl+A 等必须继续走命令总线
+    // （它们操作的是 shell 选中集，自绘层靠拉取式同步跟随，自己实现会分裂两轨）。
+    // 修饰键必须**恰好**是 Ctrl：Ctrl+Shift+F 在 keymap 里是 SelectFiles（只选文件），
+    // 用 ~kShift 掩码会把它一起放行，等于悄悄废掉一条选择族命令。
+    if (inCustomList && c.vk == 'F' && c.mods == chord::kCtrl) return false;
 
     for (const auto& b : chords_) {
         if (!(b.chord == c)) continue;
@@ -386,9 +412,13 @@ void InputRouter::OnTimer(UINT_PTR id) {
         // 超时：若刚好处在一个"完整匹配但还有更长候选"的前缀，执行它；否则取消。
         std::wstring cmd;
         if (seq_.TakePendingExact(&cmd)) {
+            seqLetters_.clear();   // 真执行了命令：字母已兑现，不再回落
             hint_.Hide();
             CommandBus::Get().InvokeByNameLegacy(cmd, L"", Actor::Seq());
         } else {
+            // 超时 = 用户不是在敲序列，只是想按首字母跳过去（§13 N4：16/26 个
+            // 字母的键入定位被序列首键吃掉）。先还字母再取消 —— Cancel 会清缓冲。
+            ReplaySeqLetters();
             Cancel();
         }
     }
@@ -396,6 +426,9 @@ void InputRouter::OnTimer(UINT_PTR id) {
 
 void InputRouter::Cancel() {
     seq_.Reset();
+    // 缓冲跟着序列状态同生共死：走到这里说明用户改主意了（Esc / 按了别的组合键 /
+    // 焦点进了编辑框），这些字母不该再冒出来变成键入定位。
+    seqLetters_.clear();
     hint_.Hide();
     overlay_.Close();   // 序列键候选弹窗与序列状态同生命周期
     if (main_) KillTimer(main_, kSeqTimer);
@@ -406,69 +439,3 @@ std::wstring InputRouter::StatusText() const {
     return CommandBus::Get().lastCommand();
 }
 
-// ---------------------------------------------------------------- 改键（批量）
-
-// 【为什么要有批次】这三个写操作原来是"改一条 = Save() + Reload()"。
-// Reload() 的代价不是写一个字段：它要重读 keymap.json、重建 281 条绑定、
-// 重建序列状态机（seq_.Reset()）、隐藏序列提示（hint_.Hide()）。
-// 于是"导入 20 条" = 20 次写盘 + 20 轮重建，而且中间每一轮都会把用户
-// 正在输入的序列状态清掉 —— 那是可见的故障，不只是慢。
-//
-// 现在：BeginBatch() 之后的写入只改内存里的覆盖表，EndBatch() 才落盘 + 重建一次。
-// 用 RAII（BatchScope）保证异常/早退也会 EndBatch —— 漏掉 EndBatch 的后果是
-// "改了但没生效也没存"，那是最难查的一类。
-void InputRouter::BeginBatch() { ++batchDepth_; }
-
-void InputRouter::EndBatch() {
-    if (batchDepth_ <= 0) return;
-    --batchDepth_;
-    if (batchDepth_ > 0) return;   // 还有外层批次没结束
-    if (!batchDirty_) return;      // 这一批什么都没改，不必重建
-    batchDirty_ = false;
-    cfg_->Save();
-    Reload();
-}
-
-void InputRouter::CommitWrite() {
-    // 批次内只标脏，批次外立即落盘 + 重建（保持单条改键的即时生效语义）。
-    if (batchDepth_ > 0) {
-        batchDirty_ = true;
-        return;
-    }
-    cfg_->Save();
-    Reload();
-}
-
-bool InputRouter::SetKeyForCommand(const std::wstring& command, const std::wstring& key) {
-    for (const auto& r : rows_) {
-        if (r.isSequence || !str::IEquals(r.command, command)) continue;
-        if (key.empty()) {
-            // "清除" = 显式解绑（写哨兵）。不能删覆盖项：删掉之后 BuildBindings 会
-            // 回落到 hk.key / SystemKeyFor，用户看到的是"清不掉"。
-            cfg_->SetHotkeyOverride(r.setting, kHotkeyDisabled);
-        } else {
-            cfg_->SetHotkeyOverride(r.setting, key);
-        }
-        CommitWrite();
-        return true;
-    }
-    return false;
-}
-
-void InputRouter::ResetDefaults() {
-    cfg_->ClearAllHotkeyOverrides();
-    // 全量清空必然有改动：批次内也要标脏，否则 EndBatch 会以为"什么都没改"
-    // 而跳过重建，界面继续显示旧的覆盖状态。
-    batchDirty_ = true;
-    CommitWrite();
-}
-
-bool InputRouter::ResetKeyForCommand(const std::wstring& command) {
-    for (const auto& r : rows_) {
-        if (r.isSequence || !str::IEquals(r.command, command)) continue;
-        cfg_->ClearHotkeyOverride(r.setting);
-        CommitWrite();
-        return true;
-    }
-    return false;
-}

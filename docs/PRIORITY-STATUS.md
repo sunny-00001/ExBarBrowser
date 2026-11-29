@@ -63,11 +63,18 @@ method: 实跑核对——CHANGELOG 修复记录 + tools/check_commands.py + src
 |---|---|---|---|---|
 | A1 | 标签切换器选中直调 `Activate(id)` | `App::ShowTabSwitcher` 末尾 | 转投 `tab.activate`（index 参数改造已就绪） | ✅ 已完成 |
 | A2a | `WM_APP_TAB_SELECT` 直调 `Activate` | `app_wnd.cpp` | 转投 `tab.activate`（语义完全等价） | ✅ 已完成 |
-| A2b | `WM_APP_TAB_CLOSE/NEW` 直调 | `app_wnd.cpp` | `tab.close` 有 `HasMultipleTabs` 前置，走总线会改变「关最后标签=退出程序」——**需设计决策** | 暂缓 |
+| A2b | `WM_APP_TAB_CLOSE/NEW` 直调 | `app_wnd.cpp` | `tab.close` 有 `HasMultipleTabs` 前置，走总线会改变「关最后标签=退出程序」——**需设计决策** | ✅ 已完成（按标签数分流） |
 | A3 | 拖拽重排无命令 | `App::MoveTab(id,toIndex)` | 补 `tab.move.to {index,to}`（AI 现在无法表达「移到第 2 位」） | ✅ 已完成 |
 | A4 | AI 改不了键位 | `InputRouter::SetKeyForCommand` 仅热键管理器可达；`config.set` 的 `hotkeys` 项只读 | 补 `hotkey.set/clear/reset` 命令族 | ✅ 已完成 |
 | A5 | 状态栏 AI chip 直调 `ToggleAiPeek()` | `statusBar_.SetClickFn` 的 `Seg_Ai` 分支 | 新命令 `win.ai.peek {无参}`（handler=ToggleAiPeek，含 ConsumeAiUnread），chip 点击转投总线 | ✅ 已完成 |
 
+> A2b 实施记录（2026-11-29 回写）：`WM_APP_TAB_CLOSE` **按标签数分流**，而不是无条件转投 ——
+> 多标签转 `tab.close {index}`（按 id 现查下标，连续关相邻标签时消息里的下标会失效），
+> 最后一个标签转 `win.quit`（与标题栏 X / Alt+F4 同源）。理由：`tab.close` 带
+> `Req::HasMultipleTabs` 且标着 undoable，一个命令不能有两种后果（多标签=可撤销的关标签、
+> 单标签=不可撤销的退出）；无条件转投会把「关闭程序」变成「什么都不发生」。
+> `WM_APP_TAB_NEW` 转投 `tab.new`（省略 path，默认值即 `nav::kThisPc`）。
+>
 > A1–A4 实施记录（2026-11-26）：枚举尾插 4 条（`TabMoveTo` / `HotkeySet` / `HotkeyClear` /
 > `HotkeyReset`），命令表带 schema + Effects + 断言（hotkey 三条曾因第 23 项"断言与豁免
 > 互斥"去掉 `kExemptConfig`，改为给 `StateSnapshot` 补 `hotkeyOverrides` 可回读字段——

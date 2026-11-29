@@ -157,6 +157,10 @@ private:
     // 在 dc 上补画分隔线。dc 传 nullptr 时自己取树的窗口 DC。
     void PaintSeparatorLines(HWND tv, HDC dc);
 
+    // 树的**全部叠绘**（组间分隔线 + 竖直滑块），WM_PAINT / WM_PRINTCLIENT 共用。
+    // 单独抽出来只是为了让子类过程里两条绘制分支合成一条，省行数。
+    void PaintTreeOverlays(HWND tv, HDC dc);
+
     // 内部树的子类化过程（要访问私有成员，所以做成静态成员而不是自由函数）。
     static LRESULT CALLBACK TreeSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                               UINT_PTR id, DWORD_PTR refData);
@@ -167,6 +171,15 @@ private:
     static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT HandleHostMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     void ShowBlankMenu(POINT screen);   // WM_APP_NAV_BLANK_MENU 的实际处理
+    // WM_APP_NAV_NODE_MENU 的实际处理：树节点右键的自绘菜单（打开/终端/复制路径/…）。
+    // 内容走 ui::Menu，与空白区菜单同源；路径来自 pendingMenuPath_。
+    void ShowNodeMenu(POINT screen);
+
+    // 节点右键的目标路径。**为什么是成员而不是消息参数**：PostMessage 只能带两个
+    // 整数，字符串过不去；而 NSTC 的事件回调栈里又不能直接弹模态层（会重入 shell，
+    // 实测卡死）。于是事件侧只记下目标、投一条消息，回到正常消息循环再显示。
+    // 单线程 UI，同一时刻只会有一个待显示的右键菜单，不需要更重的机制。
+    std::wstring pendingMenuPath_;
 
     void RegisterShellChanges();
     void UnregisterShellChanges();

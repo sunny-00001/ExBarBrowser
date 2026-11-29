@@ -120,6 +120,16 @@ void NavBar::ShowViewMenu(POINT screen) {
     row = menu.AddChecked(L"分栏 70%", vs.paneSplit == 70, 1304, ico::IconId::Dual);
     menu.Cmd(row, CmdId::ViewPaneSplitSet, L"70");
 
+    // P1/P3：视图模式策略。三条都挂 Cmd 走命令总线 —— 菜单点一下 = 一次命令，
+    // AI/脚本能复现同一件事（check_ai_meta 的菜单覆盖反查也认这个绑定）。
+    // 动作号 14xx 与 0..7 / 1xx / 2xx / 9xx / 13xx 分开，免得扩档时撞号。
+    menu.Separator();
+    menu.Add(L"记住此目录的视图", 1400, ico::IconId::DetailsView).Cmd(CmdId::ViewModeRemember);
+    menu.Add(L"清除此目录的视图记忆", 1401, ico::IconId::Close).Cmd(CmdId::ViewModeForget);
+    // 只把当前档位写成"全局默认"，已记住的目录仍优先 —— 文案必须说清，不能叫
+    // "应用到所有目录"（那样用户以为覆盖了每目录记忆，实际没有）。
+    menu.Add(L"设为全局默认视图（已记住的目录除外）", 1402, ico::IconId::GridView).Cmd(CmdId::ViewModeApplyAll);
+
     // 「选择详细信息…」「图标大小…」「设置…」放在最下面：它们是"其它可调项"的入口，
     // 与上面三组（视图/排序/分组）不是同一层级的即时动作。
     // 动作号 900/901/902 与 0..7 / 1xx / 2xx 分开，免得视图档位扩到 9 档时撞号。
@@ -147,6 +157,15 @@ void NavBar::ShowViewMenu(POINT screen) {
         case 1302: (void)CommandBus::Get().InvokeLegacy(CmdId::ViewPaneSplitSet, L"30", Actor::Ui()); break;
         case 1303: (void)CommandBus::Get().InvokeLegacy(CmdId::ViewPaneSplitSet, L"50", Actor::Ui()); break;
         case 1304: (void)CommandBus::Get().InvokeLegacy(CmdId::ViewPaneSplitSet, L"70", Actor::Ui()); break;
+        default: break;
+        }
+    } else if (data >= 1400 && data <= 1402) {
+        // 视图模式策略族：.Cmd(CmdId) 只负责右端快捷键文案，**真正的执行在这里**。
+        // 与上面双栏族同款 —— 没有这一步，菜单行既不走命令总线、也不过审计与确认门。
+        switch (data) {
+        case 1400: (void)CommandBus::Get().Invoke(CmdId::ViewModeRemember, Args::Empty(), Actor::Ui()); break;
+        case 1401: (void)CommandBus::Get().Invoke(CmdId::ViewModeForget, Args::Empty(), Actor::Ui()); break;
+        case 1402: (void)CommandBus::Get().Invoke(CmdId::ViewModeApplyAll, Args::Empty(), Actor::Ui()); break;
         default: break;
         }
     } else if (data == 901) {

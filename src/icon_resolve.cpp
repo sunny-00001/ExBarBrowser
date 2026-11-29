@@ -5,6 +5,8 @@
 
 #include <unordered_map>
 
+#include <commoncontrols.h>
+
 #include "ui_draw.h"
 #include "text_file.h"
 
@@ -111,15 +113,7 @@ std::wstring CanonicalParsing(const std::wstring& pathOrName) {
 
 // "@%SystemRoot%\system32\shell32.dll,-8964" 里的环境变量必须先展开：
 // SHLoadIndirectString 不会替我们展开，直接传原串只会得到空名。
-std::wstring ExpandEnvironment(const std::wstring& s) {
-    const UINT n = ExpandEnvironmentStringsW(s.c_str(), nullptr, 0);
-    if (!n) return s;
-    std::wstring out(n, L'\0');
-    const UINT written = ExpandEnvironmentStringsW(s.c_str(), &out[0], n);
-    if (!written || written > n) return s;
-    out.resize(written - 1);
-    return out;
-}
+// ExpandEnvironment 的实现已提升到 icon_resolve.h（地址栏也要用同一份语义）。
 
 std::wstring RegString(HKEY hive, const std::wstring& subkey, const wchar_t* value) {
     HKEY hk = nullptr;
@@ -202,11 +196,17 @@ HICON LoadDefaultIconForGuid(const std::wstring& guid, bool small) {
 }
 
 // 路径 → HICON：exbar.cpp GetPathIcon 的通用链路。
-HICON GetPathIcon(const std::wstring& rawPath, bool small) {
+// overlay 非空时同时写回覆盖图标索引（SHGFI_OVERLAYINDEX 的高 8 位）。
+// 【为什么合并成一次调用】实测加这一个标志只多 0.37 ms/项，而分开查是 1.4 ms/项；
+// 而且覆盖索引只有带 SHGFI_ICON 的调用才给（SHGFI_SYSICONINDEX|OVERLAYINDEX 对
+// 全部项返回 0），所以没有更便宜的第二条路。
+// 注意**不加** SHGFI_ADDOVERLAYS：徽标要由状态列单独画，烘焙进基图标会画两次。
+HICON GetPathIcon(const std::wstring& rawPath, bool small, int* overlay) {
+    if (overlay) *overlay = 0;
     std::wstring resolved = ResolveShellPath(rawPath);
     const wchar_t* path = resolved.c_str();
     SHFILEINFOW sfi = {};
-    DWORD flags = SHGFI_ICON | (small ? SHGFI_SMALLICON : SHGFI_LARGEICON);
+    DWORD flags = SHGFI_ICON | (small ? SHGFI_SMALLICON : SHGFI_LARGEICON) | SHGFI_OVERLAYINDEX;
 
     if (path && wcsncmp(path, L"::{", 3) == 0) {
         // 虚拟 shell 命名空间（此电脑/回收站/网络/库/快速访问…）：
@@ -228,6 +228,7 @@ HICON GetPathIcon(const std::wstring& rawPath, bool small) {
             SHFILEINFOW sfiP = {};
             if (SHGetFileInfoW((LPCWSTR)pidl, 0, &sfiP, sizeof(sfiP), flags | SHGFI_PIDL) &&
                 sfiP.hIcon) {
+                if (overlay) *overlay = static_cast<int>((sfiP.iIcon >> 24) & 0xFF);
                 CoTaskMemFree(pidl);
                 return sfiP.hIcon;
             }
@@ -235,7 +236,10 @@ HICON GetPathIcon(const std::wstring& rawPath, bool small) {
         }
         // 回退 1：把 "::{GUID}" 串直接交给 SHGetFileInfo（Win10+ 对多数已知文件夹有效；
         // 此处用不带 SHGFI_PIDL 的干净 flags，避免串被误当 PIDL）。
-        if (SHGetFileInfoW(path, 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) return sfi.hIcon;
+        if (SHGetFileInfoW(path, 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
+            if (overlay) *overlay = static_cast<int>((sfi.iIcon >> 24) & 0xFF);
+            return sfi.hIcon;
+        }
         // 回退 2：注册表 CLSID DefaultIcon。
         if (!guid.empty()) {
             if (HICON hReg = LoadDefaultIconForGuid(guid, small)) return hReg;
@@ -249,6 +253,7 @@ HICON GetPathIcon(const std::wstring& rawPath, bool small) {
             SHFILEINFOW sfiP = {};
             if (SHGetFileInfoW((LPCWSTR)pidl, 0, &sfiP, sizeof(sfiP), flags | SHGFI_PIDL) &&
                 sfiP.hIcon) {
+                if (overlay) *overlay = static_cast<int>((sfiP.iIcon >> 24) & 0xFF);
                 CoTaskMemFree(pidl);
                 return sfiP.hIcon;
             }
@@ -258,7 +263,10 @@ HICON GetPathIcon(const std::wstring& rawPath, bool small) {
         DWORD fa = GetFileAttributesW(tf::ToExtended(path).c_str());
         if (fa != INVALID_FILE_ATTRIBUTES && (fa & FILE_ATTRIBUTE_DIRECTORY))
             attr = FILE_ATTRIBUTE_DIRECTORY;
-        if (SHGetFileInfoW(path, attr, &sfi, sizeof(sfi), flags) && sfi.hIcon) return sfi.hIcon;
+        if (SHGetFileInfoW(path, attr, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
+            if (overlay) *overlay = static_cast<int>((sfi.iIcon >> 24) & 0xFF);
+            return sfi.hIcon;
+        }
     }
 
     // 保证控件永不留空：系统 stock 文件夹图标。
@@ -269,14 +277,25 @@ HICON GetPathIcon(const std::wstring& rawPath, bool small) {
 
 HICON Resolve(const std::wstring& path, bool small) {
     if (path.empty()) return nullptr;
-    return GetPathIcon(path, small);
+    return GetPathIcon(path, small, nullptr);
+}
+
+HICON ResolveEx(const std::wstring& path, bool small, int* overlayIndex) {
+    if (path.empty()) return nullptr;
+    return GetPathIcon(path, small, overlayIndex);
 }
 
 namespace {
 
 // 菜单借用图标的进程级缓存。键里带尺寸：同一路径的 16/32px 不能共用句柄。
-std::unordered_map<std::wstring, HICON>& IconCache() {
-    static std::unordered_map<std::wstring, HICON> cache;
+// 值里带覆盖索引：缓存命中时也要把索引一起还回去，否则第二帧起状态列就没徽标了。
+struct Entry {
+    HICON icon = nullptr;
+    int overlay = 0;
+};
+
+std::unordered_map<std::wstring, Entry>& IconCache() {
+    static std::unordered_map<std::wstring, Entry> cache;
     return cache;
 }
 
@@ -288,13 +307,21 @@ std::wstring CacheKey(const std::wstring& path, bool small) {
 
 }  // namespace
 
-HICON Cached(const std::wstring& path, bool small) {
+HICON Cached(const std::wstring& path, bool small) { return CachedEx(path, small, nullptr); }
+
+HICON CachedEx(const std::wstring& path, bool small, int* overlayIndex) {
+    if (overlayIndex) *overlayIndex = 0;
     if (path.empty()) return nullptr;
     const std::wstring key = CacheKey(path, small);
     auto& cache = IconCache();
     const auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-    HICON icon = Resolve(path, small);
+    if (it != cache.end()) {
+        if (overlayIndex) *overlayIndex = it->second.overlay;
+        return it->second.icon;
+    }
+    int overlay = 0;
+    HICON icon = ResolveEx(path, small, &overlay);
+    if (overlayIndex) *overlayIndex = overlay;
     if (!icon) return nullptr;
     // 【为什么只增不减、不设上限】每个 HICON 都是一个 USER 对象（每进程默认
     // 上限 1 万），但调用方对 Cached 返回的句柄是"只借不销毁"：nav_bar 的
@@ -303,15 +330,17 @@ HICON Cached(const std::wstring& path, bool small) {
     // 别人仍持有的句柄 —— 轻则画错图，重则 DrawIcon 悬空崩溃。modal::Depth 只挡
     // 得住模态弹层，挡不住这些跨帧成员。上限保护不能靠销毁已有句柄实现。
     // 代价是缓存随"访问过的不同路径"增长；这是借用契约的必要成本。
-    cache.emplace(key, icon);
+    cache.emplace(key, Entry{icon, overlay});
     return icon;
 }
 
 void ClearCache() {
     for (const auto& kv : IconCache())
-        if (kv.second) DestroyIcon(kv.second);
+        if (kv.second.icon) DestroyIcon(kv.second.icon);
     IconCache().clear();
+    TrimSizedCache();
 }
+
 
 std::wstring ParsingPath(const std::wstring& pathOrName) {
     if (pathOrName.empty()) return pathOrName;
@@ -362,6 +391,38 @@ void RememberDisplay(const std::wstring& path, const std::wstring& display) {
     SplitNamespaceRoot(canonical, &root, &suffix);
     if (!suffix.empty()) return;  // 只登记命名空间根；子项显示名由 ShellView 现取
     DisplayAuthority()[DisplayKey(root)] = display;
+}
+
+HICON OverlayIconCached(int overlayIndex) {
+    if (overlayIndex <= 0) return nullptr;
+    static std::unordered_map<int, HICON> cache;  // 只增不减：HICON 是借出的，不销毁
+    const auto found = cache.find(overlayIndex);
+    if (found != cache.end()) return found->second;
+    // 不引用 SDK 的 IID_IImageList 符号：本工程的链接器配置没有 uuid.lib，
+    // 那个 DEFINE_GUID 只给了 extern 声明。GUID 值直接内联（commoncontrols.h）。
+    static const GUID kIidImageList = {
+        0x46eb5926, 0x582e, 0x4017, {0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50}};
+    HICON icon = nullptr;
+    IImageList* list = nullptr;
+    if (SUCCEEDED(SHGetImageList(SHIL_SMALL, kIidImageList,
+                                 reinterpret_cast<void**>(&list)))) {
+        // 【必须先换算再取图】overlay 索引是**双索引模型**：SHGFI_OVERLAYINDEX 给的
+        // 是"第几个已注册的 overlay handler"（1 起算），而 IImageList 的 image
+        // index 是另一套编号，两者不是同一个坐标系。
+        // 直接 GetIcon(overlayIndex) 拿到的是**错图标**：实测本机 OneDrive 的
+        // overlay=4（仅在线/云朵）换算后应是 image 30 —— 那是云朵；不换算直接
+        // GetIcon(4) 拿到的是 image 4，一个左下回转箭头。
+        // 同理 overlay=2（此设备可用/绿勾）换算后是 image 29（对勾），
+        // 不换算拿到的是 image 2（一个文件夹形状）。
+        // 像素级比对见 docs/CUSTOM-FILE-LIST-2026-11-29.md §14.2（根因 C）。
+        int imageIndex = 0;
+        if (SUCCEEDED(list->GetOverlayImage(overlayIndex, &imageIndex)) && imageIndex >= 0) {
+            if (FAILED(list->GetIcon(imageIndex, ILD_TRANSPARENT, &icon))) icon = nullptr;
+        }
+        list->Release();
+    }
+    cache[overlayIndex] = icon;  // 失败也缓存，避免每帧重试同一坏索引
+    return icon;
 }
 
 }  // namespace ico

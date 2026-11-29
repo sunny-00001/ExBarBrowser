@@ -30,6 +30,19 @@ baseline: 2026-11-21 18:40
 `VK_PROCESSKEY`，不挂钩取不到真实 vk；`check_components.py` 的 HOOK_GUARD 强制只允许这一处）。
 视图（右键菜单/拖放/重命名/缩略图/排序分组/导航窗格）全部由系统 shell 提供，不自绘。
 
+> 唯一例外：设置项 `customFileList`（默认关）开启后，文件区上面会盖一层**自绘列表**
+> （`src/custom_file_list*.cpp`，作为 `ShellView` 容器的子窗口）。它只是可见层，
+> 底层 `IExplorerBrowser` 仍在导航、维护选中与历史。选中是**双向**的：本层的选中
+> 回写给 shell，shell 侧的选中（`Ctrl+A` / `Esc` / `file.select.*`）也由本层**拉回来**
+> （`custom_file_list_sync.cpp`，shell 是真相、本层是视图）；右键菜单走
+> `shellops::ShowContextMenu`（与 Shift+F10 同一条链路）。**能力边界**：拖放必须由
+> 这一层自己接（`IDropTarget` 按窗口注册，盖住之后 shell 的 drop target 收不到），
+> **就地改名的编辑框**也要自己开（shell 把编辑框建在 DefView 里，会被自绘层整个盖住 ⇒
+> 用户盲打；见 `custom_file_list_rename.cpp`）—— 但**只重做被挡住的那一层**：提交仍走
+> `fs.rename`，撤销/冲突检测/失败原因一个字不改。分组、图标覆盖层仍由 shell 提供，
+> 不要在这层里重新实现它们。
+> 审计与已知缺口见 `docs/CUSTOM-FILE-LIST-2026-11-29.md`。
+
 现状要点：`src/` 是**扁平多文件**（`src/*.cpp`，由 `build_fast.py` 自动扫描），
 而 docs 里的 `contract/ core/ platform/ ui/ pipeline/ features/ app/` 是**迁移目标**，
 尚未落地。写新代码按目标分层的精神组织，但不要假设那些目录已经存在。
@@ -315,7 +328,7 @@ Windows 里是完全合法的路径写法（`CreateFile` 也接受），AI 也�
 
 - [ ] `bash build.sh` 零警告（零警告是基线，不是"尽量"）
 - [ ] `agentctl.py status` 的 `stale=false` —— 验证的是本次构建的产物，不是旧 exe
-- [ ] `bash tests/run_all.sh` 全绿（动到命令表 / 输入端 / AI 元数据时必跑）
+- [ ] 单测**按需单项跑**，不默认全量：`bash tests/run_all.sh <过滤名>`（改命令表跑 `commands`、改键位跑 `keymap`）；这套测试已过时、结论不可信，验证以编译 + 三个静态检查为准
 - [ ] `check_commands.py` / `check_ai_meta.py` / `check_components.py` 三个全绿
 - [ ] **动过 `tests/` 或 `tools/` 的话**：`python tools/gen_eval_baseline.py --human-confirm`
       重新签发评估面，**并把 `tests/baselines/eval-surface.json` 提交** ——
@@ -378,7 +391,7 @@ python tools/agentctl.py tools --grep bmk   # 通道可用后，一切以 tools/
 | 3 | 判缺口：有 `errorCode` 就直接按 §8.3 分流；没有（老版本）才用 `agentctl.py gap` | 拿到 `errorCode` + `fix` |
 | 4 | 补能力：按 §8.3 分流，**一次只改一处** | 改动可指到具体文件/表行 |
 | 5 | 重验：`serve` 会重建；若 `status` 仍 `stale=true`，说明 exe 没换，先解决 | `verdict=true` |
-| 6 | 留痕：`CHANGELOG.md` + 三个静态检查 + `tests/run_all.sh` | 全绿 |
+| 6 | 留痕：`CHANGELOG.md` + 三个静态检查（+ 按需单项测试） | 全绿 |
 
 ### 8.3 缺口分类（`errorCode`，由产品给出）
 

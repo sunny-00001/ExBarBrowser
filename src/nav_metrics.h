@@ -10,9 +10,29 @@
 #pragma once
 
 constexpr int kBtn96 = 24;    // 按钮边长（独立于地址框高度）
-// 地址框/搜索框的**整体高度**（96 DPI，边框外沿到外沿）。取 28px：与 30px 导航栏
-// 留出上下各 1px；用户量的是边框，字高由字体实测决定，两者是独立量。
-constexpr int kFieldH96 = 28;
+//
+// ---- 地址框/搜索框纵向几何（96 DPI）----
+// 边框高 24 = 文字行 16 + 上下各 4（EDIT 用 EM_SETRECT 居中于边框内腔）。
+// 选中高亮由原生 EDIT 画（高度 = 字体行高，Windows 无 API 拉高），
+// 不再自绘圆角蓝块（父窗口画蓝块永远对不齐 GDI 的选区矩形）。
+//
+// 【布局口径】代码只写 96dpi 标准值，所有几何经 Theme::S() 交给系统缩放；
+// 不在本文件里换算到某个具体 DPI，也不为凑物理像素改写公式。
+constexpr int kRowH96 = 24;        // 地址栏/边框高（最外层，描边画它）
+constexpr int kFrameH96 = 24;      // 外框高 = 地址栏高（同一矩形，无内缩）
+constexpr int kSelBlockH96 = 22;   // EDIT 内腔（居中文字行用）= 24 - 2×1
+constexpr int kTextLineH96 = 16;   // 文字行高（字体实测）
+constexpr int kFrameInset96 = 0;   // 地址栏 → 外框 内缩（边框即最外层）
+constexpr int kSelInset96 = 1;     // 外框 → EDIT 内腔 内缩
+constexpr int kIconVPad96 = 3;     // 内容上下内边距 = (22-16)/2
+// 规格自洽性编译期锁定：24 = 24 + 0×2，22 = 24 - 1×2，22 = 16 + 3×2。
+static_assert(kFrameH96 + 2 * kFrameInset96 == kRowH96,
+              "边框必须与地址栏同高：外框 + 上下内缩 = 地址栏高");
+static_assert(kSelBlockH96 + 2 * kSelInset96 == kFrameH96,
+              "22/24/1 不自洽：EDIT 内腔 + 上下内缩必须等于边框高");
+static_assert(kTextLineH96 + 2 * kIconVPad96 == kSelBlockH96,
+              "22/16/3 不自洽：文字行 + 上下内边距必须等于内腔");
+// 字段圆角不在这里：它是跨栏观感，由 Theme::radiusField() 统一给出（受圆角总开关控制）。
 constexpr int kArrow96 = 12;  // 分裂箭头宽
 constexpr int kGap96 = 6;     // 按钮间距
 constexpr int kX96 = 8;       // 左起

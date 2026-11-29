@@ -86,7 +86,7 @@ P4  差异化            AI 面板 → chrome Web 化 → 与 mod 的 UI 资产�
 
 ```
 <exe>\data\
-├─ settings.json             设置/会话/最近访问/视图与窗格偏好/键位覆盖
+├─ settings.json             设置/会话/最近访问/视图与窗格偏好
 ├─ bookmarks.html           书签（Netscape + EXBAR_*，不再与 mod 共用）
 ├─ keymap.json              键位（直接编辑）
 ├─ mouse.json               鼠标规则（直接编辑）
@@ -253,7 +253,14 @@ P4  差异化            AI 面板 → chrome Web 化 → 与 mod 的 UI 资产�
     现在跑完给一份可读报告。
 - 授权：默认只读；写操作需显式开关（与 mod 的 `approval` 模型一致，AI 侧双门已实现）。
 
-### 4.6 P3-5 预览窗格（待做）
+### 4.6 P3-5 预览窗格（✅ 能力已可用，走 shell 的 `EP_PreviewPane`）
+
+> **2026-11-29 回写**：本节原计划「`IPreviewHandler` + 自绘面板」。实际落地走了更省的路：
+> `ShellView` 实现 `IExplorerPaneVisibility::GetPaneState`，对 `EP_PreviewPane` 按
+> `previewPaneWanted_` 回 `EPS_DEFAULT_ON|EPS_FORCE` / `EPS_DEFAULT_OFF|EPS_FORCE`
+> （开与关都必须 `EPS_FORCE`，否则被目录历史窗格状态盖回去，见 `shell_view.cpp` 注释），
+> 由命令 `view.toggle.preview` 控制、配置项 `showPreviewPane` 持久化。
+> 自绘 `IPreviewHandler` 面板因此**不再必要**，下面保留的是当初的评估记录。
 
 - `IPreviewHandler` + 自绘面板（右侧 `S(320)`），支持文本/图片/PDF（系统已注册的 handler）。
 - 依赖：`IFolderView` 选中变化通知（`DAdvise` `SVGIO_SELECTION` 或轮询 `WM_ACTIVATE`）。

@@ -2,6 +2,7 @@
 // 取舍与实测依据见 nav_pane.h 顶部：为什么放弃 EP_NavPane 的裁剪法、
 // 以及独立控件这条路每一条验证过的事实。
 #include "nav_pane.h"
+#include "nav_pane_scrollbar.h"   // ApplyNoNcBand（树重建后把滚动条带宽收回去）
 
 #include "config.h"
 #include "log.h"
@@ -183,66 +184,6 @@ void NavPane::UpdateSeparatorLines() {
     InvalidateRect(tv, nullptr, FALSE);
 }
 
-// 算出组界线在**内部树客户区**里的 y 坐标。
-//
-// 【坐标系 —— 探针 75 实测，别再猜】
-// INameSpaceTreeControl::GetItemRect 给的是**屏幕坐标**：实测三个根的矩形是
-// (9,32,307,52) / (9,52,307,52+20) / (9,72,...)，而那个 NSTC 窗口的屏幕原点
-// 正好是 (9,32) —— 也就是说矩形是相对**树窗口**的屏幕位置。
-// 所以要换算成树客户区坐标，用 ScreenToClient(内部树)。
-std::vector<int> NavPane::ComputeSeparatorYs(HWND tv) {
-    std::vector<int> ys;
-    if (!tree_ || !tv) return ys;
-    RECT cr{};
-    if (!GetClientRect(tv, &cr)) return ys;
-    for (const SepItem& si : sepItems_) {
-        // 用缓存的 item（见 sepItems_ 的说明），不在绘制路径上做 shell 调用。
-        IShellItem* item = si.item;
-        if (!item) continue;
-        RECT r{};
-        const HRESULT hr = tree_->GetItemRect(item, &r);
-        if (FAILED(hr)) continue;
-        POINT tl{r.left, r.top};
-        ScreenToClient(tv, &tl);
-        // 线的位置 = 新组第一行的**上边界**（= 上一行的下边界）。
-        const int y = tl.y - 1;
-        if (y < 0 || y >= cr.bottom) continue;   // 滚出可视区就不画
-        ys.push_back(y);
-    }
-    return ys;
-}
-
-// 在树的 DC 上补画分隔线。
-//
-// 【为什么这里可以安全地回 NSTC 取行矩形】此刻树的 WM_PAINT 已经走完
-// （DefSubclassProc 返回之后才走到这里），GetItemRect 是一次普通的跨窗口
-// 消息，不会重入树的绘制状态。paintingSep_ 是第二道保险：万一 NSTC 内部
-// 又触发了一次 WM_PAINT，也不许递归下去。
-void NavPane::PaintSeparatorLines(HWND tv, HDC dc) {
-    if (!tv) return;
-    if (paintingSep_) return;
-    paintingSep_ = true;
-
-    RECT cr{};
-    GetClientRect(tv, &cr);
-    const int w = cr.right - cr.left;
-    const int h = cr.bottom - cr.top;
-
-    HDC target = dc;
-    bool owned = false;
-    if (!target) {
-        target = GetDC(tv);
-        owned = true;
-    }
-    if (target && w > 0 && h > 0) {
-        std::vector<int> ys = ComputeSeparatorYs(tv);
-        sepYs_ = ys;
-        DrawSeparatorLines(target, ys, w, h, sepColor_);
-    }
-    if (owned && target) ReleaseDC(tv, target);
-
-    paintingSep_ = false;
-}
 
 void NavPane::ApplyLayoutToControl(bool syncTreeState) {
     // 宽度真正落地要走三层（探针 31 实测）：
@@ -519,28 +460,28 @@ void NavPane::SetVisible(bool visible) {
 // 给内部 SysTreeView32 刷背景/文字色。
 //
 // 【为什么必须单独刷，而不是靠视觉样式】见 ApplyTheme 里那段探针 50 的说明：
-// TreeView 的背景是它自己用 BK 色画的（实测恒为显式 RGB(255,255,255)），
-// uxtheme 的 DarkMode_Explorer 只管边框/箭头/展开按钮那套视觉样式，不管底色。
+// TreeView 的背景是它自己用 BK 色画的（实测恒为 RGB(255,255,255)），
+// uxtheme 的 DarkMode_Explorer 只管边框/箭头/展开按钮，不管底色。
 //
 // 【为什么要能被反复调用】SetRoots 会 RemoveAllRoots + 重新 AppendRoot，
-// 内部树可能被重建，之前刷过的底色会丢。所以这里是幂等的"再刷一次"，
-// 与 ApplyTheme 的 darkTheme_ 短路解耦 —— 那边判的是"模式变没变"，
-// 这边判的是"树在不在、颜色对不对"。
+// 内部树可能被重建，之前刷过的底色会丢 ⇒ 这里是幂等的"再刷一次"。
 void NavPane::PaintTreeColors(const Theme& theme) {
-    treeBg_ = theme.bg;
+    // 背景色判据收口在 theme::NavTreeBackgroundFill（深浅两种材质口径都在那边）。
+    const COLORREF bg = NavTreeBackgroundFill(theme, host_);
+    treeBg_ = bg;
     treeFg_ = theme.text;
     HWND tv = FindSysTree();
     if (!tv) return;
     // 短路只看"两个都对了没有"：只比 BK 会在"背景已设、文字还没设"时提前返回。
-    const bool sameBk = SendMessageW(tv, TVM_GETBKCOLOR, 0, 0) == static_cast<LPARAM>(theme.bg);
+    const bool sameBk = SendMessageW(tv, TVM_GETBKCOLOR, 0, 0) == static_cast<LPARAM>(bg);
     const bool sameFg =
         SendMessageW(tv, TVM_GETTEXTCOLOR, 0, 0) == static_cast<LPARAM>(theme.text);
     if (sameBk && sameFg) return;
-    SendMessageW(tv, TVM_SETBKCOLOR, 0, static_cast<LPARAM>(theme.bg));
+    SendMessageW(tv, TVM_SETBKCOLOR, 0, static_cast<LPARAM>(bg));
     SendMessageW(tv, TVM_SETTEXTCOLOR, 0, static_cast<LPARAM>(theme.text));
     // 记一行：这组颜色到底是不是有效的。深色下若 text 仍是 0，会看到"深底黑字"。
     LogDbg(L"[navpane] PaintTreeColors bg=0x%06lX fg=0x%06lX same(bk=%d fg=%d)",
-           static_cast<unsigned long>(theme.bg), static_cast<unsigned long>(theme.text),
+           static_cast<unsigned long>(bg), static_cast<unsigned long>(theme.text),
            sameBk ? 1 : 0, sameFg ? 1 : 0);
     // 改完要整块重绘，否则已画出来的行还是旧底色。
     InvalidateRect(tv, nullptr, TRUE);
@@ -550,6 +491,9 @@ void NavPane::PaintTreeColors(const Theme& theme) {
 void NavPane::RepaintTreeColorsFromCache() {
     HWND tv = FindSysTree();
     if (!tv || treeBg_ == CLR_INVALID) return;
+    // 树刚被重建（SetRoots）：新控件默认带 WS_VSCROLL，非客户区会先留出一条带宽。
+    // 这里补一次（幂等），随后的 InvalidateRect 让客户区按新宽度重画。
+    navpane::ApplyNoNcBand(tv);
     SendMessageW(tv, TVM_SETBKCOLOR, 0, static_cast<LPARAM>(treeBg_));
     if (treeFg_ != CLR_INVALID) {
         SendMessageW(tv, TVM_SETTEXTCOLOR, 0, static_cast<LPARAM>(treeFg_));

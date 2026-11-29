@@ -4,7 +4,9 @@
 #include "app.h"
 
 #include "ai_server.h"
+#include "mcp_stdio.h"   // mcpstdio::Start（首帧之后的启动活）
 #include "modal.h"
+#include "ui_draw.h"   // WM_ERASEBKGND 的底色填充（FillRectColor）
 
 // ---------------------------------------------------------------- 输入
 // chrome（导航栏/标签栏/书签栏等自绘栏）的鼠标事件 → 路由给 InputRouter。
@@ -47,15 +49,40 @@ bool App::OnChromeMouse(int target, UINT msg, int button, int mods, POINT pt) {
 LRESULT CALLBACK App::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     App& self = Get();
     switch (m) {
+    case WM_ERASEBKGND: {
+        // 主窗口类**没有**注册背景刷（客户区平时被子窗口铺满），而 ApplyTheme
+        // 里的 InvalidateRect(..., TRUE) 会要求擦背景 —— 没有这个分支时 DefWindowProc
+        // 什么都不做，一旦布局留出 1px 缝，露出的就是上一帧残留而不是主题色。
+        // 这里用与视图区同一个判据填一次；WS_CLIPCHILDREN 已把子窗口区域裁掉，
+        // 实际只会填到真正露出来的部分。
+        HDC dc = reinterpret_cast<HDC>(w);
+        RECT rc{};
+        GetClientRect(h, &rc);
+        ui::FillRectColor(dc, rc, SurfaceBackgroundFill(self.theme_, self.theme_.bg));
+        return 1;
+    }
     case WM_CREATE:
         self.hwnd_ = h;
         self.hInst_ = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(h, GWLP_HINSTANCE));
         self.OnCreate();
+        // 客户区材质（Mica/Acrylic）：Compositor 要求线程已有 DispatcherQueue。
+        // InitThread 幂等；Attach 内部整链路失败会静默降级，不影响窗口创建。
+        HostBackdrop::InitThread();
+        // 【门必须与 ApplyBackdrop / ApplyTheme 同源】此前这里直接读配置档位，
+        // 绕过了 BackdropVisible()：高对比度 / 低版本 Win10 下 ApplyBackdrop 会
+        // 把档位强制成 kNone，但材质层仍挂上 —— 透明栏底露出黑洞。ApplyTheme
+        // 的 Detach 只是事后补救，依赖 timing；这里从源头对齐。
+        if (BackdropVisible())
+            self.hostBackdrop_.Attach(h, CurrentBackdropKind());
         return 0;
 
-    case WM_SIZE:
+    case WM_SIZE: {
         self.Layout();
+        RECT rcBackdrop{};
+        GetClientRect(h, &rcBackdrop);
+        self.hostBackdrop_.SetSize(rcBackdrop.right, rcBackdrop.bottom);
         return 0;
+    }
 
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(l);
@@ -84,9 +111,6 @@ LRESULT CALLBACK App::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (w == kSessionTimer) {
             KillTimer(h, kSessionTimer);
             self.SaveSessionSnapshot();   // 崩溃前的最后一份可恢复会话
-        } else if (w == kViewRefreshTimer) {
-            KillTimer(h, kViewRefreshTimer);
-            self.RefreshActive();         // 合并后的唯一一次视图刷新（M7）
         } else
             self.input_.OnTimer(w);
         return 0;
@@ -103,12 +127,6 @@ LRESULT CALLBACK App::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         self.ApplyDiscoveredRootsIfReady();
         return 0;
 
-    // 文件视图自动刷新（M7）：shell 变更由 NavPane 回投到这里，
-    // 用合并定时器去抖后刷一次活动视图。见 nav_pane_shell.cpp 的 kViewShellEvents。
-    case WM_APP_VIEW_AUTO_REFRESH:
-        self.ScheduleViewAutoRefresh();
-        return 0;
-
     // 关标签时摘下来的视图，现在真正销毁（探针 84：每个 20~69 ms）。
     // 放在消息循环里做，就不会挡在"用户点 X"的那一帧上。
     // 只清一次队列；清理过程中若又有人关了标签，会再投一条消息，下轮再清。
@@ -116,11 +134,38 @@ LRESULT CALLBACK App::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         self.ReclaimPendingViews();
         return 0;
 
+    // 押后的主题重建：一次补一个窗格（见 common.h 该消息的说明）。
+    // 放在消息循环里而不是 ApplyTheme 里，是为了让"换肤"与"重建 EBC"分开落地：
+    // 前者一帧换完，后者逐条消息做，绘制与输入都能插进来。
+    case WM_APP_THEME_REBUILD:
+        self.RebuildOneDeferredThemePane();
+        return 0;
+
     // 首帧已画出来：把启动期押后的活补上（双栏的右窗格视图）。
     // 见 app.h 的 startupPending_ 与 App::Run 里 PostMessage 处的说明。
     case WM_APP_STARTUP_SETTLE: {
         if (!self.startupPending_) return 0;
         self.startupPending_ = false;
+
+        // ── 首帧已落地：把不占首屏的活补上 ──────────────────────────────
+        // 顺序与原来一致（通道 → 面板 → stdio，后两者要连刚建好的管道）。
+        // 这三件合计 141 ms，且都不需要窗口可见 —— 见 App::Run 里 kbhook 处
+        // 的说明。放在这里：用户先看到完整首帧，这 141 ms 在消息循环里花。
+        self.SyncAiChannel();
+        self.InitAiPanel();
+        mcpstdio::Start(self.hwnd_);
+
+        // 状态栏首屏不要空着：RefreshStats 对"非前台"按 5 拍（4 秒）节流，
+        // 而启动这一刻窗口刚显示、还没拿到前台 ⇒ 实测状态栏空 2.6 秒。
+        // 显式标脏再刷，跳过那层节流（走一次全量取数，代价见 RefreshStats
+        // 里关于 8.2 ms / 85.7 ms 的注释）。
+        //
+        // 【不能挪到 ShowWindow 之前】试过，会谎报"0 个对象"：那时
+        // CurrentView() 已非空但 EBC 的 BrowseToIDList 还没填完，
+        // GetItemCount 是 0。首帧画完之后这里才有真值。
+        self.MarkStatsDirty();
+        self.RefreshStats();
+
         // 【必须判 dualPane —— 否则单栏启动白建一个右视图】
         // 实测：dualPane=false 时这里仍然调 EnsurePaneView(t, 1)，
         // 日志 [+1328] 第二个 Initialize → [+1781] "右视图已补建"，
@@ -350,12 +395,16 @@ LRESULT CALLBACK App::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
 
     case WM_CLOSE:
-        if (!self.ConfirmExit()) return 0;
-        self.OnDestroy();
-        DestroyWindow(h);
+        // 标题栏 X / Alt+F4 = win.quit。以前这里直调 ConfirmExit + DestroyWindow：
+        // 命令面板执行 win.quit 有审计、有失败上报，点 X 却没有 —— 同一个
+        // "退出程序"两种强度。转投后两条路共用同一份 ConfirmExit 实现
+        // （win.quit 在 kNoConfirmDestructive 里，handler 自带更具体的确认，
+        // 不会连问两次）。handler 里的 DestroyWindow 不发 WM_CLOSE，无递归。
+        (void)CommandBus::Get().Invoke(CmdId::QuitExplorer, Args::Empty(), Actor::Ui());
         return 0;
 
     case WM_DESTROY:
+        self.hostBackdrop_.Detach();  // 视觉层必须在 HWND 失效前释放
         self.tabStrip_.ReleaseIcons();
         self.theme_.Shutdown();
         PostQuitMessage(0);

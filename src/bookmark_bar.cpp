@@ -174,6 +174,7 @@ LRESULT BookmarkBar::Handle(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!info || i < 0 || i >= static_cast<int>(items_.size())) return FALSE;
         info->name = items_[static_cast<size_t>(i)].label;
         info->path = items_[static_cast<size_t>(i)].path;
+        info->id = items_[static_cast<size_t>(i)].id;
         info->rect = items_[static_cast<size_t>(i)].rc;
         info->selected = (i == kbdIdx_);
         return TRUE;

@@ -21,11 +21,6 @@ void InputRouter::BuildRows() {
     rows_.clear();
     std::map<std::wstring, int> counts;
 
-    // 覆盖表预先摊平成 map：逐行扫 vector 是 O(n²)（112 行 × 覆盖数），
-    // 而且"有没有覆盖"与"覆盖成什么"要分别回答（哨兵 vs 键位）。
-    std::map<std::wstring, std::wstring> overrides;
-    for (const auto& kv : cfg_->HotkeyOverrides()) overrides[kv.first] = kv.second;
-
     for (const auto& hk : keymap_.hotkeys) {
         BindingRow row;
         row.setting = hk.setting;
@@ -39,15 +34,20 @@ void InputRouter::BuildRows() {
         row.scope = def ? def->scopeUi : L"全局";
         row.implemented = def && def->implemented;
         row.nativeKey = SystemKeyFor(hk.setting);
-        // 生效键文本同样走唯一解析（覆盖 → 表内 → 系统原生键；"-" = 显式解绑）。
+        // 生效键文本同样走唯一解析（表内值 → 系统原生键；"-" = 显式解绑）。
         // 这里以前是就地复制的一份同规则代码 —— 两份的结局是"管理器说绑了 X、
         // 实际生效的是 Y"。
-        const std::wstring key = keybinding::ResolveKey(
-            hk.setting, hk.key, cfg_->HotkeyOverrides());
-        // 来源：只有覆盖表里真有这一项、且不是哨兵，才算"我改过"。
-        auto ov = overrides.find(hk.setting);
-        row.unbound = key == kHotkeyDisabled;
-        row.custom = ov != overrides.end() && !row.unbound;
+        const std::wstring key = keybinding::ResolveKey(hk.setting, hk.key);
+        // 来源：keymap.json 里这条写了**非出厂值**，才算"我改过"。
+        // 判据是"与出厂默认不同"，不是"有没有覆盖项"——现在只有一份文件，
+        // 覆盖项这个概念不存在了。
+        //
+        // 【必须比文件里的值，不能比 key】key 是 ResolveKey 的结果：出厂空键的
+        // 条目（Ctrl+W / Ctrl+C 等 20 条，靠系统原生键生效）解析出来是 "Ctrl+W"，
+        // 与出厂值 "" 一比就全被判成"我改过"——"已自定义"筛选项里会冒出二十条
+        // 用户从没碰过的行。要问的是"文件里写的是不是出厂那个写法"。
+        row.unbound = hk.key == kHotkeyDisabled;
+        row.custom = !row.unbound && hk.key != DefaultKeyFor(hk.setting);
         row.key = row.unbound ? std::wstring(L"（未绑定）") : key;
         KeyChord c;
         // 哨兵 "-" 会被 chord::Parse 当成 VK_OEM_MINUS 解析成功，于是所有"未绑定"

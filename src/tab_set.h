@@ -37,13 +37,28 @@ struct TabRef {
     bool pinned = false;
 };
 
-// 标签最终显示名：用户改名 > Shell 名 > 路径末级。
+// 标签显示名里的 token（只在用户改名 alias 里展开，未改名走原生名）：
+//   %P = 完整路径 · %N = 名称（Shell 名 / 路径末级）· %R = 父目录名。
+// 显示时展开而不是改名时固化：路径变了 %N/%R 会跟着新目录变。
+inline void ExpandTitleToken(std::wstring& s, const wchar_t* token, const std::wstring& value) {
+    size_t pos = 0;
+    while ((pos = s.find(token, pos)) != std::wstring::npos) {
+        s.replace(pos, 2, value);
+        pos += value.size();
+    }
+}
+
+// 标签最终显示名：用户改名（含 token）> Shell 名 > 路径末级。
 // 唯一实现 —— 标签栏、窗口标题、命令面板都读这里，否则会出现
 // "标签栏是改名后的、窗口标题还是旧名"。
 inline std::wstring DisplayTitle(const TabRef& t) {
-    if (!t.alias.empty()) return t.alias;
-    if (!t.title.empty()) return t.title;
-    return nav::Leaf(t.path);
+    const std::wstring base = t.title.empty() ? nav::Leaf(t.path) : t.title;
+    if (t.alias.empty() || t.alias.find(L'%') == std::wstring::npos) return t.alias.empty() ? base : t.alias;
+    std::wstring out = t.alias;
+    ExpandTitleToken(out, L"%P", t.path);
+    ExpandTitleToken(out, L"%N", base);
+    ExpandTitleToken(out, L"%R", nav::Leaf(nav::ParentOf(t.path)));
+    return out;
 }
 
 // 一条路径在一组路径里是否出现两次以上（大小写不敏感）。

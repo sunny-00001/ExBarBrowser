@@ -400,6 +400,10 @@ MENU_ACTIONS = {
     '标签·固定标签': 'tab.pin',
     '标签·取消固定': 'tab.pin',
     '标签·重新打开关闭的标签': 'tab.reopen',
+    # 标签组（复用颜色作组标识）：三条都有命令入口，登记后纳入第 16 项覆盖检查。
+    '标签·同组下一个标签': 'tab.group.next',
+    '标签·同组上一个标签': 'tab.group.prev',
+    '标签·关闭同组其他标签': 'tab.group.close',
     # ---- 视图菜单（nav_bar_actions.cpp）----
     '视图·选择详细信息…': 'view.columns.choose',
     '视图·图标大小…': 'view.zoom.choose',
@@ -417,6 +421,10 @@ MENU_ACTIONS = {
     '视图·分栏 30%': 'view.pane.split',
     '视图·分栏 50%': 'view.pane.split',
     '视图·分栏 70%': 'view.pane.split',
+    # 视图模式策略族（视图菜单 14xx 动作号）：三条各有自己的命令。
+    '视图·记住此目录的视图': 'view.mode.remember',
+    '视图·清除此目录的视图记忆': 'view.mode.forget',
+    '视图·设为全局默认视图（已记住的目录除外）': 'view.mode.apply.all',
     # 分割条右键菜单（app_pane_chips.cpp 的 ShowBarMenu）—— 与视图菜单同族，
     # 文案是它独有的两条（视图菜单里没有）。
     '视图·互换两栏目录': 'view.pane.swap',
@@ -482,10 +490,76 @@ MENU_ACTIONS = {
     # ---- 导航窗格空白区右键（nav_pane_shell.cpp 的 ui::Menu 链）----
     '导航·刷新': 'nav.refresh',
     '导航·展开所有文件夹': 'nav.tree.expand.all',
+    # ---- 导航窗格**节点**右键（同文件 ShowNodeMenu）----
+    # 每条都落到一条已有命令，参数由 ShowNodeMenu 在派发时给（path/target/text）。
+    '导航·在新标签页中打开': 'tab.new',
+    '导航·在新窗口中打开': 'fs.open.window',
+    '导航·在此处打开终端': 'ext.terminal.at',
+    '导航·复制路径': 'clipboard.copy',
+    '导航·添加到书签': 'bmk.add.path',
+    '导航·属性': 'fs.properties',
+    # ---- 地址栏编辑框右键（nav_bar_paste.cpp 的 ui::Menu 链）----
+    # 撤销/剪切/复制/粘贴 走的是 EDIT 控件的原生消息（EM_UNDO / WM_CUT /
+    # WM_COPY / WM_PASTE），不是应用动作 —— 登记到 file.cut/file.copy/
+    # file.paste 是张冠李戴（那三条作用于**文件区**，不是地址栏输入框）。
+    # 「粘贴并前往」是应用动作（把剪贴板里的路径当地址），但目前只有右键/
+    # 中键两条人路，没有命令入口。五条都是真缺口，如实登记。
+    '地址栏·撤销': None,
+    '地址栏·剪切': None,
+    '地址栏·复制': None,
+    '地址栏·粘贴': None,
+    '地址栏·粘贴并前往': None,
     # 「（暂无搜索历史）」是禁用提示行，不是动作（点它什么也不发生）。
     # 这类行单列在 MENU_DISABLED_HINTS：它们既不是缺口、也不该进覆盖计数 ——
     # 混进"待做"清单里只会把真缺口冲淡。
     '搜索·（暂无搜索历史）': None,
+    # ---- 自绘文件列表的列头右键菜单 + 筛选菜单（custom_file_list_header.cpp
+    # / custom_file_list_filter.cpp）----
+    # 这五项是**自绘层自己的**视图状态（按哪列排、列宽、筛选桶），与 shell
+    # 视图的命令不是一回事：
+    #   · `view.sort.bykey` 排的是 **shell 视图**，不是自绘列表的列排序；
+    #   · `view.columns.set` 写的是 shell 的列定义，不是自绘层的 widths96。
+    # 登记成这两条就是张冠李戴（与「地址栏·撤销 → file.cut」同类错误），
+    # 所以如实登记为缺口：人工可达，但**尚无结构化入口**。
+    # 变量文案（列名表 kColumnLabels、日期桶 kDateNames、大小桶 kSizeNames）
+    # 是运行时值，抽不出静态文案，不进本表（由第 15 项与命令表保证）。
+    '文件列表·升序排序': None,
+    '文件列表·降序排序': None,
+    # 分组是这一族里**唯一**有跨实现口径入口的：`view.group` 写 config.groupBy，
+    # 自绘层的 RefreshFromShell 每拍收敛它（custom_file_list_rows.cpp 的
+    # SyncGroupFromConfig）。所以登记真别名，不是 None —— 机器能通过命令改分组。
+    # 二级菜单里六个档位的文案是数组（kGroupLabels），属变量文案，不进本表。
+    '文件列表·分组(G)': 'view.group',
+    # 文本筛选只有 Ctrl+F 与这个菜单项两条人工路径，没有命令别名 —— 如实登记缺口。
+    '文件列表·文本筛选…': None,
+    '文件列表·自动调整列宽': None,
+    '文件列表·列宽(N)': None,
+    '文件列表·自定义(N)': None,
+    '文件列表·自动调整所有列宽': None,
+    # Everything 风格列管理：2026-11-29 第二轮把「添加列 / 最近移除 / 管理列」
+    # 三段式收成一个**循环式**列管理面板（出厂全可见时前两个入口必然空）。
+    # 它仍是自绘层自己的列显隐/顺序，与 shell 视图的 view.columns.* 不是一回事
+    # （见上面同款理由），如实登记 None。
+    '文件列表·隐藏此列': None,
+    '文件列表·列管理(M)': None,
+    '文件列表·恢复默认列布局': None,
+    # 2026-11-29 第三轮：筛选菜单的「全部」原本写作"全部（清除筛选）"，但它只清
+    # **本列**（名称列还要连 Ctrl+F 一起清），文案在撒谎；改名为"清除本列筛选"，
+    # 并新增一条真正清全部的「清除所有筛选」。三条都是自绘层筛选状态，无命令入口。
+    #
+    # 注：第 16 项扫描器的正则抓 `.Add*` 的**第二个参数**当动作号，而
+    # `AddChecked(label, checked, id, ...)` 的第二参数是勾选布尔 —— 所以这条
+    # 报错括号里会显示 `colClean` 而不是 `kFltAll`。仅影响报错文案的展示，
+    # 登记键用的是**文案**，判定本身不受影响。
+    '文件列表·全部（清除本列筛选）': None,
+    '文件列表·清除所有筛选': None,
+    # 列管理面板的「全部显示」：一次性把 visible 全置 1，面板不关（循环式勾选）。
+    '文件列表·全部显示': None,
+    # 「添加属性列…」打开的是自绘层**自己的扩展列集合**（Prefs::extCols），
+    # 与 shell 视图的 view.columns.* 不是一回事（同「列管理」的理由），
+    # 也没有任何命令能改这份集合 —— 如实登记缺口。
+    # 注：登记键**不带尾部省略号** —— 扫描器会先 `replace('...', '')` 再比对。
+    '文件列表·添加属性列(A)': None,
 }
 
 # 菜单里的**禁用提示行**：文案存在、动作号 < 0、恒为 disabled，
@@ -497,6 +571,15 @@ MENU_ACTIONS = {
 # 判据只看"这一行的点下去有没有语义"，那件事只有写菜单的人知道。
 MENU_DISABLED_HINTS = {
     '搜索·（暂无搜索历史）',
+    # 书签项菜单里的空态说明行（bookmark_bar_itemmenu.cpp：动作号 -1 + 禁用位）。
+    # 与「（暂无搜索历史）」同一类 —— 点它什么也不发生。
+    # 之前只登记在 MENU_ACTIONS 里、没进本表，于是它被算成"人工可达但无
+    # 结构化入口"的缺口，把真缺口清单冲淡（真缺口只有一条，却显示成两条）。
+    '书签·（暂无其它分类）',
+    # 「添加属性列」面板里的分组标题是变量文案（c.group，取自候选表），抽不出静态
+    # 文案，本来就不进本项；但"配置带来的列"那条标题是**字面量**，会被扫到。
+    # 它是灰行（kActHint + disabled），点下去什么也不发生 —— 归本表，不算缺口。
+    '文件列表·配置带来的列（点一下移除）',
 }
 
 
@@ -1970,6 +2053,28 @@ def main():
         # 撤销历史弹层（状态栏 chip 弹出的「撤销 N 步 / 重做」菜单）：
         # 菜单项走 file.undo.to / cmd.redo，编号与 file.undo.to 同一口径。
         'app_undo_history.cpp': '撤销历史',
+        # 地址栏编辑框右键菜单（nav_bar_paste.cpp）：撤销/剪切/复制/粘贴 +
+        # 粘贴并前往。从 nav_bar_actions.cpp 拆出（那边已顶 500 行硬规则），
+        # 不登记的话这一族菜单项会**整片逃出**第 16 项扫描。
+        'nav_bar_paste.cpp': '地址栏',
+        # 快捷键管理器的命令下拉（hotkey_manager_detail.cpp）：列表项是
+        # **当前视图里的命令标题**（变量文案，抽不出静态文案），所以登记后
+        # 不会给 MENU_ACTIONS 增项；但不登记它的菜单面同样逃出第 16 项。
+        'hotkey_manager_detail.cpp': '快捷键',
+        # 自绘文件列表的**列头右键菜单**（custom_file_list_header.cpp）与
+        # **筛选菜单**（custom_file_list_filter.cpp）：这两个文件是 2026-11-29
+        # 从 custom_file_list.cpp 拆出来的（职责拆分：列宽拖拽/列显隐 与
+        # 扩展名/日期桶/大小桶筛选 各自独立）。拆的时候没同步登记区域名，
+        # 于是第 16 项的扫描面漏掉了这两个文件 —— 菜单项整片逃出审计，
+        # 而检查照样绿（漏登记是静默的）。补登记，区域名沿用"文件列表"。
+        'custom_file_list_header.cpp': '文件列表',
+        'custom_file_list_filter.cpp': '文件列表',
+        # 列头菜单从 header.cpp 再拆出（守单文件 ≤500 行），区域名沿用"文件列表"，
+        # 否则这一族菜单项会整片逃出第 16 项扫描（漏登记是静默的）。
+        'custom_file_list_columns.cpp': '文件列表',
+        # 「添加属性列」二级面板再从 columns.cpp 拆出（同样守单文件 ≤500 行）。
+        # 它建的是同一族菜单（循环式勾选面板），区域名沿用"文件列表"。
+        'custom_file_list_extpick.cpp': '文件列表',
     }
     # 判据是"**真的在这里构建菜单**"，不是"文件里出现过 ui::Menu 这个词"：
     # app_state.cpp 只是调 ui::Menu::SetShortcutResolver（把快捷键文案接给组件），
@@ -2007,6 +2112,13 @@ def main():
                 label = '锁定'
             full = area + '·' + label
             if full in registered:
+                continue
+            # 【禁用提示行不是动作】灰行（分组标题 / 空态说明）文案是字面量、
+            # 动作号也像模像样，但它点下去什么也不发生 —— MENU_DISABLED_HINTS
+            # 已经把它单列成"不是动作"，本项若还要求它进 MENU_ACTIONS，
+            # 就等于逼着人把同一行在两处登记、且第二处语义是错的。
+            # （实测：加「添加属性列」面板的"配置带来的列"灰行时踩到。）
+            if full in MENU_DISABLED_HINTS:
                 continue
             unregistered.append((full, m.group(2)))
     if unregistered:
@@ -2060,6 +2172,9 @@ def main():
         '书签空白右键': ('void BookmarkBar::ShowEmptyMenu', ['void BookmarkBar::ShowEmptyMenu']),
         '分类弹层右键': ('void BookmarkBar::ShowCategoryItemMenu', ['void BookmarkBar::ShowCategoryItemMenu']),
         '视图下拉': ('void NavBar::ShowViewMenu', [
+            # 13xx 双栏族 / 14xx 视图策略族在菜单自己的 data 分支里 Invoke ——
+            # 漏掉这个锚点时，这两族 .Cmd 行会被误报成"没走总线"。
+            'void NavBar::ShowViewMenu',
             'navBar_.SetViewFn', 'navBar_.SetSettingsFn',
             'navBar_.SetColumnsFn', 'navBar_.SetZoomFn']),
         '导航空白右键': ('void NavPane::ShowBlankMenu', ['void NavPane::ShowBlankMenu']),
@@ -2821,6 +2936,39 @@ def main():
             fail('跨会话经验缺：' + label)
     else:
         ok('经验池先验证后入库 + 隔离/淘汰/ledger；统计覆盖错误率、轮数、人工改写')
+
+    # ---------------------------------------------------------------- 29
+    # 第 3 轮复审（2026-11-28 B6）："声明了却没人实现"的命令在能力目录里撒谎。
+    # check_commands.py 只做 表/keymap/处理器 三方对账 —— implemented=false
+    # 的条目三方都对得上（没 handler、没 keymap 引用），于是一直"绿"。
+    # 判据钉死：每条 implemented=false 都要在 title 里带显式废弃理由标记
+    # "（未实现：<理由>）"；理由若写"改用 X"，X 必须存在且已实现。
+    print('\n29. 未实现命令必须显式声明废弃理由（能力目录不许撒谎）')
+    dead = [c for c in cmds if not c['implemented']]
+    bad = 0
+    for c in dead:
+        t = c['title'] or ''
+        m = re.search(r'（未实现：([^）]+)）', t)
+        if not m:
+            fail(f'{c["name"]} implemented=false 但 title 没有"（未实现：<理由>）"标记')
+            bad += 1
+            continue
+        reason = m.group(1).strip()
+        if len(reason) < 4:
+            fail(f'{c["name"]} 的废弃理由太短："{reason}"')
+            bad += 1
+        alt = re.search(r'改用\s+([\w.]+)', reason)
+        if alt:
+            alt_name = alt.group(1)
+            target = next((x for x in cmds if x['name'] == alt_name), None)
+            if not target:
+                fail(f'{c["name"]} 的废弃理由指认的替代命令不存在：{alt_name}')
+                bad += 1
+            elif not target['implemented']:
+                fail(f'{c["name"]} 的废弃理由指认的替代命令也未实现：{alt_name}')
+                bad += 1
+    if not bad:
+        ok(f'{len(dead)} 条未实现命令都带显式废弃理由：' + ', '.join(c['name'] for c in dead))
 
     print()
     if g_fail:

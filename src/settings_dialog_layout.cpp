@@ -14,6 +14,7 @@
 #include "config.h"
 #include "settings_bounds.h"
 #include "ui_draw.h"
+#include "centered_edit.h"
 
 namespace {
 
@@ -21,8 +22,12 @@ namespace {
 // 分开放就会差几个像素（"按钮压着文字"）。
 // 左栏宽 / 右栏宽 / 值控件宽不再写死：它们各有设置项（见下面三个 *96 函数）。
 constexpr int kHeadHeight = 46;
+constexpr int kCtrlHeight96 = 24;  // 控件框高（96dpi 逻辑像素），与导航栏边框同高
+// FrameRectColor 画的是 1px 物理边框（不随 DPI 缩放），而 WM_CTLCOLOREDIT 返回的
+// 实心底刷会擦掉 EDIT 整个客户区。EDIT 若在上下左右贴满框，留白就把边框盖成白边
+// —— 必须各让出这 1px，父窗口画的边框才露得出来（导航栏地址框同样是内缩 1px）。
+constexpr int kEditBorderInsetPx = 1;
 constexpr int kStatusHeight = 26;
-constexpr int kSearchHeight = 28;
 constexpr int kFooterHeight = 30;
 constexpr int kWheelHintHeight = 28;  // 左栏滚轮提示行
 constexpr int kFormPad = 24;       // 中栏左右留白
@@ -110,9 +115,10 @@ int SettingsDialog::EditLineHeight() const {
 }
 
 int SettingsDialog::CtrlHeight() const {
-    const int pad = theme_ ? theme_->S(ui::kEditVPad96) : ui::kEditVPad96;
-    // 控件高不是手写常量：文字行高 + 上下等宽留白，和导航栏输入框同一口径。
-    return EditLineHeight() + pad * 2;
+    // 控件框高固定 24px（96dpi 逻辑值），缩放统一走 Theme::S() —— 与导航栏
+    // 地址框/搜索框的边框同高。文字行（18px）由共享组件用 EM_SETRECT 居中，
+    // 上下留白 = (24-18)/2 = 3px，不再靠 pad 凑高度。
+    return theme_ ? theme_->S(kCtrlHeight96) : kCtrlHeight96;
 }
 
 const wchar_t* SettingsDialog::UnitOf(const std::wstring& key) {
@@ -162,8 +168,10 @@ void SettingsDialog::Layout() {
     form_ = {colB_.left, headH, colB_.right, bodyH};
 
     // 左栏：搜索框 → 分类列表 → 滚轮提示 → 底部计数。
+    // 搜索框与中栏设置项编辑框共用 CtrlHeight()（24px 框高），两处同一把尺子。
     const int pad = theme_->S(12);
-    searchBox_ = {colA_.left + pad, pad, colA_.right - pad, pad + theme_->S(kSearchHeight)};
+    const int searchH = CtrlHeight();
+    searchBox_ = {colA_.left + pad, pad, colA_.right - pad, pad + searchH};
     const int footH = theme_->S(kFooterHeight);
     foot_ = {colA_.left,
              std::max<LONG>(static_cast<LONG>(searchBox_.bottom), static_cast<LONG>(bodyH - footH)),
@@ -193,16 +201,17 @@ void SettingsDialog::Layout() {
     LayoutRows();
     LayoutRight();
 
-    // 搜索框里的 EDIT：贴着放大镜图标右边放。
-    // 纵向不铺满框：与导航栏输入框一样，只占实测文字行高并在框内居中，
-    // 于是文字上方/下方的留白必然相等（铺满整框会让单行 EDIT 文字贴顶）。
+    // 搜索框里的 EDIT：贴着放大镜图标右边放。与导航栏共用组件：EDIT 占满内腔，
+    // 文字行由 EM_SETRECT 垂直居中（不再靠缩窗口凑居中）。
     if (searchEdit_) {
         const int iconW = theme_->S(22);
         const int lineH = EditLineHeight();
-        const RECT line = ui::CenteredLineRect(searchBox_, lineH);
-        const RECT er{searchBox_.left + iconW, line.top,
-                      searchBox_.right - theme_->S(8), line.bottom};
-        MoveWindow(searchEdit_, er.left, er.top, er.right - er.left, er.bottom - er.top, TRUE);
+        // 照抄导航栏地址框：左右各留 kEditHInset96（4px），文字不贴框边。
+        const int hInset = theme_->S(kEditHInset96);
+        const int x = searchBox_.left + iconW + hInset;
+        const int w = searchBox_.right - theme_->S(8) - hInset - x;
+        ui::edit::Place(searchEdit_, x, searchBox_.top + kEditBorderInsetPx, w,
+                        searchBox_.bottom - searchBox_.top - 2 * kEditBorderInsetPx, lineH);
     }
     // 行内编辑框跟着被编辑的那一格走（数字框本体，不含单位）。
     // 定位逻辑收在 PlaceValueEdit 里：Layout 与 ScrollBy 都会动 rowLayout_。
@@ -231,17 +240,19 @@ void SettingsDialog::PlaceValueEdit() {
         ShowWindow(valueEdit_, SW_HIDE);
         return;
     }
-    // EDIT 只占 rl.edit（box 的横向 + line 的纵向），不是整个 box ——
-    // 与导航栏地址框同一条规则：单行 EDIT 铺满整框会把文字贴顶。
+    // 与导航栏共用组件：EDIT 占满 box 内腔（四边各让出 1px 边框），文字行由
+    // EM_SETRECT 垂直居中。横向仍只到单位之前（rl.edit.right），编辑态数字不会
+    // 压住"毫秒"两字。
     const RECT& n = rl.edit;
-    MoveWindow(valueEdit_, n.left, n.top, n.right - n.left, n.bottom - n.top, TRUE);
+    ui::edit::Place(valueEdit_, n.left, rl.box.top + kEditBorderInsetPx, n.right - n.left,
+                    rl.box.bottom - rl.box.top - 2 * kEditBorderInsetPx, EditLineHeight());
     ShowWindow(valueEdit_, SW_SHOW);
 }
 
 void SettingsDialog::LayoutRows() {
     rowLayout_.assign(rows_.size(), RowLayout{});
     const int rh = RowHeight();
-    const int ch = CtrlHeight();            // text lineH + 上下各 kEditVPad96
+    const int ch = CtrlHeight();            // 控件框高 24px（96dpi）
     const int lineH = EditLineHeight();
     const int padX = theme_ ? theme_->S(kFormPad) : 24;
     const int nameW = theme_ ? theme_->S(kNameCol) : 186;
@@ -316,8 +327,10 @@ void SettingsDialog::LayoutRows() {
             if (unit && dc) unitW = ui::MeasureText(dc, theme_->font, unit);
             if (unitW) {
                 const int ugap = theme_ ? theme_->S(kValueUnitGap) : kValueUnitGap;
-                rl.unit = {rl.box.right - ugap - unitW, lineTop, rl.box.right - ugap,
-                           lineTop + lineH};
+                const int hInset = theme_ ? theme_->S(kEditHInset96) : kEditHInset96;
+                // 单位也跟着内缩 4px，否则数字框右边距比字符串框少一截。
+                rl.unit = {rl.box.right - hInset - ugap - unitW, lineTop,
+                           rl.box.right - hInset - ugap, lineTop + lineH};
             }
         } else if (row.entry->kind == settings_reg::Kind::Str && row.writable) {
             // 可写的自由字符串（当前只有 searchRangePath）：给它一个真正的输入框
@@ -330,10 +343,10 @@ void SettingsDialog::LayoutRows() {
             // 只读的复合值（数组 / 对象）：没有控件盒子，右端画一句摘要。
             rl.box = {rl.ctrl.left, lineTop, rl.ctrl.right, lineTop + lineH};
         }
-        // 原生 EDIT 的窗口：横向跟控件盒，纵向跟文字行。
-        // 带单位的数字框要让出单位那一截（框仍是统一宽度，只是 EDIT 不盖到
-        // 单位上）—— 否则编辑态的数字会压在"毫秒"两个字上面。
-        rl.edit = {rl.box.left, lineTop, rl.box.right, lineTop + lineH};
+        // 原生 EDIT 的窗口：横向跟控件盒但左右各留 kEditHInset96（照抄导航栏
+        // 地址框的内缩口径），纵向跟文字行。带单位的数字框要让出单位那一截。
+        const int hInset = theme_ ? theme_->S(kEditHInset96) : kEditHInset96;
+        rl.edit = {rl.box.left + hInset, lineTop, rl.box.right - hInset, lineTop + lineH};
         if (rl.unit.right > rl.unit.left) {
             const int gap = theme_ ? theme_->S(kValueUnitGap) : kValueUnitGap;
             rl.edit.right = std::max(rl.edit.left, rl.unit.left - gap);

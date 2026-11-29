@@ -19,7 +19,7 @@
 // 加一行就多一个可调项，界面 / 命令 / AI 三边同时看到它。手写控件的话，
 // "表里有、界面没有"会变成静默的能力缺失 —— 而那种缺失没有任何检查会报。
 //
-// 【只读项】窗口几何、会话、键位覆盖这些项只提供读取：界面上灰显且点不动，
+// 【只读项】窗口几何、会话、键位（改 keymap.json）这些项只提供读取：界面上灰显且点不动，
 // 右栏改说"该项由程序维护"。比"干脆不列出来"诚实 —— 用户不会以为程序没有
 // 这个设置。
 #pragma once
@@ -194,7 +194,7 @@ private:
     int RowHeight() const;
     int CtrlHeight() const;
     // 单行文字行高：与导航栏地址框/搜索框共用 ui::EditLineHeight。
-    // 自绘文字的矩形和原生 EDIT 的窗口都取这一把尺子，上下留白才会相等。
+    // 自绘文字矩形与共享组件的 EM_SETRECT 文字行都取这一把尺子。
     int EditLineHeight() const;
     // 右栏"说明"块要显示的文本（该项没有说明时给一句占位）。
     //
@@ -323,6 +323,10 @@ private:
     // 数值与右侧单位之间的留白（96 DPI 逻辑像素）。布局用它算 EDIT/单位矩形，
     // 绘制用它算文字内缩 —— 这份必须共用：差一个像素，进入编辑态文字就跳位。
     static constexpr int kValueUnitGap = 6;
+    // EDIT 文字与框边的左右内边距（96dpi 逻辑像素），与导航栏地址框的
+    // kFieldRadius96=4 同一口径。布局（EDIT 窗口与单位矩形）与绘制（自绘文字
+    // 矩形）必须共用同一把尺子，否则进入编辑态文字会往左右跳一截。
+    static constexpr int kEditHInset96 = 4;
 
     int density_ = kDefaultDensity;       // kRowHeights 的下标
     // 编辑态与"刚被拒绝"都用**键名**定位，不用 rows_ 下标：RebuildModel 会

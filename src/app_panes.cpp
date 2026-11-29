@@ -189,11 +189,9 @@ bool App::EnsurePaneView(Tab* tab, int paneIndex) {
     }
     auto view = std::make_unique<ShellView>(theme_);
     WirePaneCallbacks(tab, paneIndex, view.get());
-    // 导航树是**全局一棵**（App 的 navTree_），不属于任何窗格 —— 所以每个窗格
-    // 在创建时都声明"不要自己的导航树"。GetPaneState(EP_NavPane) 因此在首次
-    // 导航时就回关，Shell 根本不建那条 187px 的列：窗格内容区从左边第一个像素
-    // 就是文件列表，不会留空白。旧做法（建树再 SW_HIDE）宽度不回收，切窗格时
-    // 被隐藏的一栏左侧会残留一块空白 —— 这正是"切左切右各空一次"的成因。
+    // 导航树是全局一棵，不属于窗格 —— 每个窗格创建时都声明"不要自己的导航树"。
+    // GetPaneState(EP_NavPane) 在首次导航时回关，Shell 就不建那条 187px 的列；
+    // 旧做法（建树再 SW_HIDE）宽度不回收，切窗格时左侧残留空白（"切左右各空一次"的成因）。
     view->PresetNoNavPane();
     if (!view->Create(viewArea_, path)) {
         LogDbg(L"[pane] 创建窗格失败：%s", path.c_str());
@@ -204,6 +202,8 @@ bool App::EnsurePaneView(Tab* tab, int paneIndex) {
     const std::wstring settled = view->path().empty() ? path : view->path();
     if (p->nav.here().empty()) p->nav.Reset(settled);
     p->view = std::move(view);
+    // settled 必须传：首次导航是异步的，此刻 view->path() 还空，自绘层会先藏起来（首帧露原生列表）。
+    SetupCustomFileView(tab, paneIndex, p->view.get(), settled);
     ApplyPersistedViewState(p->view.get());
     return true;
 }

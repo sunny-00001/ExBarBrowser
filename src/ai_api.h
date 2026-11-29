@@ -231,6 +231,12 @@ struct StateSnapshot {
     // ---- 可写状态的回读（每个都对应一条 view.* / bmk.* 命令）----
     int sortMode = -1;                    // view.sort 改写；-1 = 未知
     int groupBy = -1;                     // view.group 改写
+    // ---- 视图模式策略的可回读面（view.mode.* / config.set 改写）----
+    bool viewReapplyOnNav = true;         // 导航后是否按策略重套档位
+    int viewSysFolderMode = -1;           // 系统文件夹专属档，-1 = 跟随全局
+    int viewModeRuleCount = 0;            // 每目录覆盖表条数
+    // 每条 "path|mode" 摘要串：只给条数不足以复查"记住的是哪条路径/哪一档"。
+    std::vector<std::wstring> viewModeRules;
     // 任意属性键的回读（P3-4）：view.sort.bykey / view.group.bykey 改写。
     // 规范格式 "{GUID},pid"；空 = 未知/未分组。与 int 档位并存但互不推导：
     // 档位是常用列的快捷方式，bykey 覆盖任意列，两条路径都从 shell 现读。
@@ -385,11 +391,11 @@ struct StateSnapshot {
     std::wstring aiPanelError;
     std::wstring aiPanelWebView;
 
-    // ---- 键位覆盖的可回读面（hotkey.set / hotkey.clear / hotkey.reset）----
-    // 覆盖表本身（setting → 按键）。断言语言没有"集合相等"，所以三条键位命令
-    // 只能写 $changed / $unchanged（改没改这个字段），"绑的是什么"用
-    // nav 侧的 keymap 读回（tool.list / cmd.help 会带 bindings）。
-    // 与 Config::s().hotkeyOverrides 同源，config.set 的只读项 hotkeys 也读它。
+    // ---- 键位的可回读面（hotkey.set / hotkey.clear / hotkey.reset）----
+    // keymap.json 里的组合键（setting → 按键，含 "-" 解绑哨兵）。
+    // 断言语言没有"集合相等"，所以三条键位命令只能写 $changed / $unchanged
+    // （改没改这个字段）；"某条命令绑的是什么"用 cmd.help / hotkey.list 读。
+    // 与 data/keymap.json 同源（Config 不再另存一份覆盖表）。
     std::vector<std::pair<std::wstring, std::wstring>> hotkeyOverrides;
 };
 using StateFn = std::function<StateSnapshot()>;

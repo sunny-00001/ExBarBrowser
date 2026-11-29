@@ -9,10 +9,12 @@
 #include "hotkey_manager.h"
 
 #include <algorithm>
+#include <utility>
 
 #include "config.h"
 #include "settings_bounds.h"
 #include "ui_draw.h"
+#include "centered_edit.h"
 
 namespace {
 
@@ -55,29 +57,6 @@ int CfgDetailWidth() {
 //
 // 【为什么是成员函数里的静态数组】ToolButton 是私有嵌套类型，放在匿名
 // 命名空间里编不过；做成成员函数既满足访问权限，又保证只有一份实例。
-const HotkeyManager::ToolButton* HotkeyManager::ToolbarItems(int* count) {
-    static const ToolButton kItems[] = {
-        // 两张表的开关（并排两颗，当前那颗填强调色）。
-        {kToolTabChord, ico::IconId::Keyboard, L"组合键", L"可改键的组合键表（回车改键 / Delete 清除）"},
-        {kToolTabSeq, ico::IconId::Bolt, L"序列键", L"多键序列表（只读参考：改 keymap.json 的 sequences）"},
-        {kToolNone, ico::IconId::None, L"", L""},   // 分隔
-        {kToolEdit, ico::IconId::Edit, L"改键", L"为选中的命令录制新组合键（回车 / 双击行）"},
-        {kToolClear, ico::IconId::Close, L"清除", L"解绑选中的命令（Delete）"},
-        {kToolReset, ico::IconId::Undo, L"还原", L"把选中的命令还原成默认键位（F2）"},
-        {kToolNone, ico::IconId::None, L"", L""},   // 分隔
-        {kToolUndo, ico::IconId::Undo, L"撤销", L"撤销上一次改键（Ctrl+Z）"},
-        {kToolRedo, ico::IconId::Refresh, L"重做", L"重做被撤销的改键（Ctrl+Shift+Z）"},
-        {kToolNone, ico::IconId::None, L"", L""},   // 分隔
-        {kToolCopyId, ico::IconId::Copy, L"复制 id", L"复制选中命令的 id（Ctrl+C）"},
-        {kToolExport, ico::IconId::Export, L"导出", L"把自定义键位导出到剪贴板（JSON）"},
-        {kToolImport, ico::IconId::Import, L"导入", L"从剪贴板导入键位覆盖（JSON）"},
-        {kToolNone, ico::IconId::None, L"", L""},   // 分隔
-        {kToolPreset, ico::IconId::Settings, L"方案", L"套用一套键位方案（资源管理器 / TC / Opus / Vim）"},
-    };
-    if (count) *count = static_cast<int>(std::size(kItems));
-    return kItems;
-}
-
 void HotkeyManager::MinClientSize(const Theme& theme, int* w, int* h) {
     // 最小宽度 = 三栏 + 两条内边距（栏与栏之间不重叠，所以只加 pad 不加边框）。
     if (w) *w = theme.S(CfgRailWidth()) + theme.S(kMidMinW96) + theme.S(CfgDetailWidth());
@@ -138,145 +117,34 @@ void HotkeyManager::Layout() {
     tableHead_ = {colB_.left, colB_.top, colB_.right, colB_.top + rowH};
     body_ = {colB_.left, tableHead_.bottom, colB_.right, colB_.bottom - theme_->S(6)};
 
-    // 真正的 EDIT 落在画出来的圆角框里。左右各缩 2px 让圆角露出来，否则
-    // 矩形的 EDIT 会把四个角切平 —— 看着像"框没画完"。
-    if (searchEdit_ && searchField_.right > searchField_.left) {
-        const int iconPx = theme_->iconSmall();
-        const int lineH = ui::EditLineHeight(nullptr, theme_->font, theme_->S(18));
-        RECT inner{searchField_.left + theme_->S(8) + iconPx + theme_->S(6),
-                   searchField_.top + theme_->S(2), searchField_.right - theme_->S(2),
-                   searchField_.bottom - theme_->S(2)};
-        const RECT line = ui::CenteredLineRect(inner, lineH);
-        MoveWindow(searchEdit_, line.left, line.top, std::max(1, static_cast<int>(line.right - line.left)),
-                   std::max(1, static_cast<int>(line.bottom - line.top)), TRUE);
+    // 与地址框同规格：EDIT 占满内腔高，文字行由共享组件用 EM_SETRECT 精确居中。
+    // 单行 EDIT 的文字恒贴客户区顶，CenteredLineRect 只挪窗口不挪文字 ——
+    // 那正是用户报的"文字与边框上下不对齐"。多行 EDIT 的文本矩形顶 =
+    // (内腔高 - 行高)/2，文字与原生选中高亮都落在这一行，上下留白必然相等。
+    if (searchEdit_ && searchInner_.right > searchInner_.left) {
+        int lineH = theme_->S(18);
+        if (HDC dc = GetDC(hwnd_)) {
+            lineH = ui::EditLineHeight(dc, theme_->font, lineH);
+            ReleaseDC(hwnd_, dc);
+        }
+        const int left = searchIconRc_.right + theme_->S(6);
+        const int w = std::max(1, static_cast<int>(searchInner_.right - theme_->S(4) - left));
+        const int innerH = searchInner_.bottom - searchInner_.top;
+        ui::edit::Place(searchEdit_, left, searchInner_.top, w, innerH, lineH);
     }
 
     LayoutRows();
     LayoutRight();
-}
-
-void HotkeyManager::LayoutToolbar() {
-    if (!theme_) return;
-    toolRects_.clear();
-    int n = 0;
-    const ToolButton* items = ToolbarItems(&n);
-    // 按钮高度 = 栏高减上下各 2px。栏高现在跟行高走（见 Layout），所以这里
-    // **必须由栏高推出来**，不能再挂一个独立常量 —— 行高调到 22 时那个常量
-    // 会让按钮顶出栏外，而界面上只表现为"按钮压着分隔线"。
-    const int barH = toolbar_.bottom - toolbar_.top;
-    const int btnH = std::max(theme_->S(16), barH - theme_->S(4));
-    const int y = toolbar_.top + (barH - btnH) / 2;
-    // 分组内边距与组间距：组间距明显大于组内，才有"这是两组"的读法。
-    const int padIn = theme_->S(4);
-    const int padGroup = theme_->S(14);
-    const int iconPx = theme_->iconSmall();
-    int x = toolbar_.left + theme_->S(10);
-
-    HDC dc = GetDC(hwnd_);
-    for (int i = 0; i < n; ++i) {
-        const ToolButton& b = items[i];
-        if (b.id == kToolNone) {
-            // 分隔符：位置在布局里就定下来（画的时候直接用这一份）。
-            //
-            // 【为什么不再"画的时候从相邻按钮反推中点"】那套算法依赖"分隔符前面
-            // 恰好有 i 颗按钮"这个巧合才能按下标取到正确的矩形；加一颗按钮、
-            // 或两个分隔符相邻，就会取到别的按钮上（甚至越界）。
-            // 现在它跟按钮一样是一条记录，只是 id = kToolNone（命中时天然等于
-            // "没命中"），于是"有几颗按钮、几条线"两处不再各算一遍。
-            const int sx = x + padGroup / 2;
-            ToolRect tr;
-            tr.id = kToolNone;
-            tr.rc = {sx, toolbar_.top + theme_->S(6), sx + 1, toolbar_.bottom - theme_->S(6)};
-            toolRects_.push_back(tr);
-            x += padGroup;
-            continue;
-        }
-        // 按钮宽度 = 图标 + 间距 + 文字宽 + 左右内边距。
-        // 量字必须用与绘制同一个字体，否则按钮会窄一点（文字被截）。
-        const int textW = b.text && *b.text
-                              ? ui::MeasureText(dc, theme_->font, b.text, -1)
-                              : 0;
-        const int w = padIn * 2 + iconPx + (textW > 0 ? theme_->S(6) + textW : 0);
-        ToolRect tr;
-        tr.id = b.id;
-        tr.rc = {x, y, x + w, y + btnH};
-        toolRects_.push_back(tr);
-        x += w + theme_->S(2);
-    }
-    ReleaseDC(hwnd_, dc);
-
-    // ---- 右端：搜索框 + 录制按钮，吃按钮剩下的空间 ----
-    //
-    // 【顺序是"先按钮、后搜索框"】按钮宽度由内容定死（文字不能截），搜索框
-    // 能屈能伸，所以后者吃剩余。这里必须等按钮排完才知道剩多少 —— 以前是
-    // 先按固定 220 摆好搜索框、再看左侧够不够，于是加两颗按钮（表开关）之后
-    // 它要么压住按钮、要么整块消失，两种都不对。
-    //
-    // 【先缩后收】剩余空间不足 220 时按剩余给，低到 140 以下才整块收掉：
-    // 从"能打字"到"没有"之间应该有一段"窄但能用"，否则窗口稍微窄一点搜索框
-    // 就凭空消失，用户会以为搜索功能坏了。
-    const int rightIn = toolbar_.right - theme_->S(10);
-    const int recW = theme_->S(32);
-    const int gap = theme_->S(6);
-    recordBtn_ = {rightIn - recW, y, rightIn, y + btnH};
-    const int avail = recordBtn_.left - gap - x;
-    const int searchW = std::min(theme_->S(220), avail);
-    if (searchW < theme_->S(140)) {
-        // 按钮永远优先 —— 看不见搜索框只是不方便，看不见按钮是功能缺失。
-        searchField_ = {};
-        recordBtn_ = {};
-    } else {
-        searchField_ = {recordBtn_.left - gap - searchW, y, recordBtn_.left - gap, y + btnH};
-    }
+    // 工具栏热区跟着按钮走：浮层提示必须在布局之后重建，否则按钮挪了、
+    // 提示还停在老位置（"悬浮到按钮上没反应"的一种隐蔽成因）。
+    RebuildTooltips();
 }
 
 bool HotkeyManager::ToolEnabled(int id) const {
-    const Row* row = Selected();
-    switch (id) {
-    case kToolTabChord:
-    case kToolTabSeq:
-        // 表开关永远可点：点当前这张表是"没有变化"，不是"不允许"。
-        // 禁用它会让用户以为另一张表也坏了。
-        return true;
-    case kToolEdit:
-    case kToolClear:
-    case kToolReset:
-        // 序列键不能在这里改（要动 keymap.json 的状态机）；没选中也不能。
-        return row && !row->sequence;
-    case kToolUndo:
-        return !undo_.empty();
-    case kToolRedo:
-        return !redo_.empty();
-    case kToolCopyId:
-        return row != nullptr || !multiSel_.empty();
-    case kToolExport:
-        // 没有任何自定义时导出得到空表 —— 那是"按了没反应"的观感，直接禁用。
-        return totalCustom_ > 0;
-    case kToolImport:
-        return true;   // 能不能导入要看剪贴板内容，点下去再判并说清原因
-    case kToolPreset:
-        // 方案与选中行无关：套用是整表动作，任何时候都该能点。
-        //
-        // 【这条曾经漏过】新增枚举没写分支时落到 default 的 false —— 按钮画成
-        // 禁用色，点上去什么都不发生。而"能不能点"与"点了做什么"在两个文件里
-        // （layout / actions），编译期不会提示漏了哪一个。
-        return true;
-    case kToolNone:
-        // 分隔符不是按钮，永远不可点。显式列出它，是为了让上面每一个 ToolId
-        // 都出现在 case 里 —— 这样新增枚举项时 -Wswitch 会报"未处理"，
-        // 而不是静默落到 default。
-        return false;
-    }
-    // 走到这里说明枚举加了新值却没加 case。-Wswitch 已经会报，这里再兜一层。
-    return false;
+    // 启用判定与"点下去为什么没反应"的文案同源：只留一个真相。
+    return id != kToolNone && ToolDisabledReason(id).empty();
 }
 
-int HotkeyManager::HitTool(int x, int y) const {
-    const POINT pt{x, y};
-    for (const ToolRect& tr : toolRects_)
-        if (PtInRect(&tr.rc, pt)) return tr.id;
-    return kToolNone;
-}
 
 int HotkeyManager::HitSortHeader(int x, int y) const {
     const POINT pt{x, y};
@@ -312,8 +180,8 @@ void HotkeyManager::LayoutRows() {
                                               tableHead_.bottom}});
     columns_.push_back({kSortScope, L"范围", {scopeL, tableHead_.top, scopeL + scopeW,
                                               tableHead_.bottom}});
-    columns_.push_back({kSortKey, L"键位", {chipL, tableHead_.top, chipL + chipW,
-                                            tableHead_.bottom}});
+    columns_.push_back({kSortKey, tableType_ == kTypeMouse ? L"手势" : L"键位",
+                        {chipL, tableHead_.top, chipL + chipW, tableHead_.bottom}});
     columns_.push_back({kSortStatus, L"状态", {statusL, tableHead_.top, right,
                                                tableHead_.bottom}});
 
@@ -349,15 +217,35 @@ void HotkeyManager::LayoutRight() {
     int y = detailBox_.top;
 
     detail_.title = {l, y, r, y + theme_->S(46)};   // 两行
-    y = detail_.title.bottom + theme_->S(2);
-    detail_.cmd = {l, y, r, y + lineH};
-    y = detail_.cmd.bottom + theme_->S(14);
-    detail_.keyLabel = {l, y, r, y + lineH};
-    y = detail_.keyLabel.bottom + theme_->S(4);
-    // 键位芯片高度与列表行同高：芯片是"一行里的那个东西"，
-    // 它比行还高的话，右栏的芯片与中栏的芯片看起来就不是同一种控件。
-    detail_.keyChip = {l, y, r, y + theme_->S(CfgRowHeight())};
-    y = detail_.keyChip.bottom + theme_->S(10);
+    y = detail_.title.bottom + theme_->S(4);
+
+    // ---- 三个表单字段：标签在左，EDIT 在右 ----
+    //
+    // 【为什么是真 EDIT 而不是画出来的文字】命令 id 要能选中复制（粘到
+    // hotkey.set），键位要能直接键入（不必先按回车进捕获态）。画出来的
+    // 文字两样都做不到 —— 那正是"侧边栏缺少编辑框"的反馈。
+    // Box 画在父窗口上（父窗口先绘制，子控件后绘制），Edit 内缩 1px，
+    // 于是控件自己的背景不会盖掉这圈边框。
+    const int labelW = theme_->S(40);
+    const int inset = 1;
+    auto field = [&](RECT& label, RECT& box, RECT& edit, int h) {
+        label = {l, y, l + labelW, y + h};
+        box = {l + labelW + theme_->S(4), y, r, y + h};
+        edit = {box.left + inset, box.top + inset, box.right - inset, box.bottom - inset};
+        y = box.bottom + theme_->S(6);
+    };
+    field(detail_.cmdLabel, detail_.cmdBox, detail_.cmdEdit, lineH);
+    // 命令字段右端留一颗 ⌄：它把"只读 id"变成"可键入跳转 + 点开列表选命令"。
+    // EDIT 收窄到箭头左侧，否则输入光标会压在箭头上。
+    const int dropW = theme_->iconChevron() + theme_->S(10);
+    detail_.cmdDrop = {detail_.cmdBox.right - dropW, detail_.cmdBox.top,
+                       detail_.cmdBox.right, detail_.cmdBox.bottom};
+    detail_.cmdEdit.right = detail_.cmdDrop.left - inset;
+    field(detail_.scopeLabel, detail_.scopeBox, detail_.scopeEdit, lineH);
+    // 键位字段与中栏芯片同高（RowHeight）：它是这块表单的主字段。
+    field(detail_.keyLabel, detail_.keyBox, detail_.keyEdit, RowHeight());
+    y += theme_->S(2);
+
     detail_.meta = {l, y, r, y + lineH};
     y = detail_.meta.bottom + theme_->S(2);
     detail_.defaultKey = {l, y, r, y + lineH};
@@ -375,6 +263,20 @@ void HotkeyManager::LayoutRight() {
     // 冲突说明吃掉中间剩下的空间（可能三四行）。
     detail_.conflict = {l, detail_.defaultKey.bottom + theme_->S(10), r,
                         std::max(detail_.defaultKey.bottom + theme_->S(10), detail_.hint.top - theme_->S(6))};
+
+    // 三个 EDIT 的文字行垂直居中（与地址栏/搜索框同一个组件）。
+    int editLineH = lineH - 2 * inset;
+    if (HDC dc = GetDC(hwnd_)) {
+        editLineH = ui::EditLineHeight(dc, theme_->font, editLineH);
+        ReleaseDC(hwnd_, dc);
+    }
+    auto placeEdit = [&](HWND e, const RECT& rc) {
+        if (!e) return;
+        ui::edit::Place(e, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, editLineH);
+    };
+    placeEdit(cmdEdit_, detail_.cmdEdit);
+    placeEdit(scopeEdit_, detail_.scopeEdit);
+    placeEdit(keyEdit_, detail_.keyEdit);
 }
 
 int HotkeyManager::HitGroup(int x, int y) const {
@@ -385,7 +287,9 @@ int HotkeyManager::HitGroup(int x, int y) const {
     // 以前这里是 S(32)、中栏是 S(30)，两栏的行距肉眼可见地不齐。
     const int rh = RowHeight();
     const int idx = (y - railList_.top) / rh;
-    if (idx < 0 || idx >= static_cast<int>(groups_.size())) return -1;
+    if (idx < 0 || idx >= static_cast<int>(visibleGroups_.size())) return -1;
+    // 返回的是**可见序号**（绘制时第几行），不是 groups_ 下标 —— 搜索收敛后
+    // 两者不再相等。调用方要拿 id 必须再过一次 visibleGroups_。
     return idx;
 }
 
@@ -400,6 +304,9 @@ int HotkeyManager::HitRow(int x, int y) const {
 
 int HotkeyManager::HitDetail(int x, int y) const {
     const POINT pt{x, y};
+    // 命令字段的 ⌄ 先判：它在 cmdBox 右端，与 cmdEdit 不重叠，但放前面
+    // 更稳（万一以后把 EDIT 撑满，命中也不会被 EDIT 吃掉）。
+    if (PtInRect(&detail_.cmdDrop, pt)) return 5;
     if (PtInRect(&detail_.edit, pt)) return 1;
     if (PtInRect(&detail_.clear, pt)) return 2;
     if (PtInRect(&detail_.reset, pt)) return 3;

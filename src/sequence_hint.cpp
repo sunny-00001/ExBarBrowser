@@ -55,6 +55,14 @@ void SequenceHint::Show(const std::wstring& prefix,
     int x = rc.right - width_ - theme_->S(16);
     int y = rc.bottom - height_ - theme_->S(40);
     SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width_, height_, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // 气泡四角不能露出直角底色。
+    ui::ApplyRoundRegion(hwnd_, width_, height_, theme_->radiusPopup());
+    // 尺寸定下来后再设框延伸（GetClientRect 取的就是这版尺寸）。
+    // 深色全客户区延伸 + 自绘底刷黑 = 真 DWM 材质；浅色不延伸。
+    // 深色登记必须先于材质：DWM 依此决定材质深浅，漏登记会把弹层判成浅色窗。
+    ApplyDarkTitleBar(hwnd_, theme_->dark);
+    AllowDarkForWindow(hwnd_, theme_->dark);
+    ApplyBackdrop(hwnd_, CurrentBackdropKind(), theme_->dark);
     visible_ = true;
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
@@ -83,16 +91,11 @@ LRESULT CALLBACK SequenceHint::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 void SequenceHint::Paint(HWND h) {
-    ui::PaintBuffered(h, theme_->listBg, [&](HDC mem, const RECT& rc) {
-        // 边框：整窗一圈 1px（用四条分隔线，避免再建 pen/brush 一套样板）
-        RECT t{0, 0, rc.right, 0};
-        ui::DrawSeparator(mem, t, false, theme_->editBorder);
-        RECT b{0, rc.bottom - 1, rc.right, rc.bottom - 1};
-        ui::DrawSeparator(mem, b, false, theme_->editBorder);
-        RECT lft{0, 0, 0, rc.bottom};
-        ui::DrawSeparator(mem, lft, true, theme_->editBorder);
-        RECT rgt{rc.right - 1, 0, rc.right - 1, rc.bottom};
-        ui::DrawSeparator(mem, rgt, true, theme_->editBorder);
+    ui::PaintBuffered(h, SurfaceBackgroundFill(*theme_, theme_->listBg),
+                      [&](HDC mem, const RECT& rc) {
+        // 边框：整窗一圈 1px 圆角描边（开关关掉时半径归零自动退回直角框）。
+        ui::FrameRoundColor(mem, RECT{0, 0, rc.right, rc.bottom},
+                            theme_->radiusPopup(), theme_->editBorder);
 
         ui::ScopedFont font(mem, theme_->font);
         const int pad = theme_->S(10);

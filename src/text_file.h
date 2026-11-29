@@ -46,6 +46,37 @@ std::wstring ToExtended(const std::wstring& path);
 bool AppendLine(const std::wstring& path, const std::string& bytes, unsigned long long rotateAtBytes,
                 int checkEveryN);
 
+// 高频追加用的持久句柄：与 AppendLine 共用同一段轮转实现（轮转只此一份）。
+//
+// 【为什么需要】调试日志每行一条（log.cpp），而 AppendLine 是
+// CreateFileW -> WriteFile -> CloseHandle，实测 1.21 ms/行（NTFS + 实时防护）；
+// 复用句柄是 0.02 ms/行 —— 差 72.7 倍。启动期 95 行日志因此白花约 115 ms。
+// 日志是排障设施，不该变成被排障对象自己的开销。
+//
+// 【为什么不做成 AppendLine 的默认行为】它同时服务审计日志，那边要的是
+// "每行落盘"，与调试日志的取舍正好相反。动共用实现等于替审计做可靠性降级。
+//
+// 【线程】每线程一个实例（调用方用 thread_local）。FILE_APPEND_DATA 下每次
+// WriteFile 是原子追加，行不会被截断；行序可能交错，但那在旧实现里同样存在。
+class LineSink {
+public:
+    LineSink() = default;
+    ~LineSink();
+    LineSink(const LineSink&) = delete;
+    LineSink& operator=(const LineSink&) = delete;
+
+    bool Append(const std::wstring& path, const std::string& bytes, unsigned long long rotateAtBytes,
+                int checkEveryN);
+
+private:
+    // HANDLE 存成 void*：本头文件刻意不引 <windows.h>（它被大量 TU 包含）。
+    // nullptr 表示"未打开"，与 INVALID_HANDLE_VALUE 同义。
+    void* h_ = nullptr;
+    std::wstring path_;
+    int sinceCheck_ = 0;
+    int sinceFlush_ = 0;
+};
+
 bool Exists(const std::wstring& path);
 // 是不是目录。不存在的路径返回 false（调用方应先用 Exists 区分"不存在"与"是文件"）。
 bool IsDirectory(const std::wstring& path);

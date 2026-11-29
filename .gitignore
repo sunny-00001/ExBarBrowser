@@ -87,7 +87,10 @@ data/settings.json.tmp
 data/settings.json.bak
 data/bookmarks.html
 # keymap.json / mouse.json 是随程序分发的出厂规则表（用户可直接改），必须入库并进发布包；
-# 开发者本机对它们的改动若不想提交，用 git update-index --skip-worktree 局部屏蔽。
+# 【keymap.json 现在还会被程序写】改键 / 清除 / 还原 / 导入都直接改写它（唯一真相），
+# 于是开发时在界面里改一个键，git status 里就会冒出 data/keymap.json。不想提交本机键位：
+#   git update-index --skip-worktree data/keymap.json
+# （gen_keymap.py --check 比的是 HEAD 那份，所以本机改动不会让校验变红。）
 # data/keymap.json  ← 有意不忽略
 # data/mouse.json   ← 有意不忽略
 data/aichat.json
@@ -194,3 +197,31 @@ aichat/_removed_opus/
 # 命名约定 tmp_ 前缀 = 临时；src/ 下以 tmp_ 开头的 .cpp 也不参与构建
 # （build_fast.py 排除 tmp_* / _* / *.bak.cpp）。
 tmp_*
+
+# ── 取证/复验的一次性产物（2026-11-29 发版前收口）────────────────────────────
+# 判据：只服务一次调试、不被源码或文档引用、重跑即可再生的，一律不入库。
+# 注意：tools/backdrop_verify/ 与 tools/vm_probe/ 里被 docs/WINDOW-BACKDROP 引用的
+# 探针源码（.py/.cpp）仍要入库；只忽略它们产出的大体积截图与中间结果。
+.probe/
+.probe-tmp-*/
+.tmp_*
+.tmpnav/
+# 标签栏形状/几何的一次性追踪与工作表
+ebb_tabs_dump*.txt
+tabstrip_dump*.txt
+tab_shape_*.svg
+# 设置/视图探针的临时 profile（每个都含 settings.json 与日志，会污染 data/）
+data/test-profile-*/
+data/test-multisort-files/
+# 拆分/替换过程中的中间副本（*.before-split / *.orig）
+src/*.before-split
+# 手工量宽留下的空文件（无扩展名，纯临时记录）
+可用宽
+# PNG 读写小工具：只被 tmp_* 脚本 import，不属于工程资产
+pnglib.py
+# 探针截图与结果（重跑可再生成）
+tools/vm_probe/
+tools/backdrop_verify/*.png
+tools/backdrop_verify/*.bmp
+tools/backdrop_verify/*_result.json
+tools/backdrop_verify/lay_out.txt

@@ -11,7 +11,9 @@ void TabStrip::EnsureVisible(int index) {
     if (!overflow_ || index < 0 || index >= static_cast<int>(tabRects_.size())) return;
     const RECT& r = tabRects_[static_cast<size_t>(index)];
     // 留出左边距：贴边显示的激活标签与栏缘粘连，观感差一档。
-    const int margin = theme_->S(6);
+    // 斜切样式的形状比槽位左右各多伸 over 像素（见 ShapeMetrics），边距要把它
+    // 算进去 —— 否则贴边显示时形状被栏缘切掉一截（左边那半截弧没了）。
+    const int margin = theme_->S(6) + ShapeMetrics().over;
     if (r.left < margin)
         ScrollBy(r.left - margin);
     else if (r.right > tabViewRight_)
@@ -30,6 +32,37 @@ void TabStrip::ScrollBy(int dx) {
     }
 }
 
+// 当前形状的几度量。经典样式下三项全为 0（调用方不必分支"是不是斜切"）。
+//
+// 【为什么按物理栏高换算】比例令牌（D/H=0.584、G/H=0.660）住在 theme.h，物理
+// 像素乘在物理高度上才等于设计比例 —— 若拿逻辑高度来乘，DPI 一放大形状就与
+// 比例脱节（100% 下对的形状在 150% 下会变窄）。
+//
+// 【为什么用 clientH_ 而不是 theme_->barTab()】画出来的标签高度就是客户区
+// 高度（Layout 里 RECT{r.left,0,r.right,h}，h = rc.bottom）。用 clientH_ 才
+// 与实际画出的形状同一个高度；栏高令牌只是"还没布局"时的兜底。
+tabshape::Metrics TabStrip::ShapeMetrics() const {
+    if (!theme_) return {};
+    if (Config::Get().s().tabShape != tabshape::kSlant) return {};
+    const int barH = clientH_ > 0 ? clientH_ : theme_->barTab();
+    return tabshape::MetricsOf(true, theme_->tabSlantD(barH), theme_->tabSlantGap(barH));
+}
+
+// 标签栏几何的**唯一**重排入口（改标签宽度 / 形状后调它）。
+//
+// 【为什么不靠 AffectsLayout】那条只管整窗客户区的分配；App::Layout 只
+// MoveWindow 标签栏，尺寸没变时不发 WM_SIZE —— 标签栏于是不会自己重排，
+// 表现为"config.set tabShape 返回成功、界面却没变"。
+//
+// 三件事缺一不可：重排矩形、挪 tooltip 热区、重绘（只挪热区不重绘的话
+// 屏幕上还是旧形状，但鼠标提示已经按新位置弹了）。
+void TabStrip::RefreshLayout() {
+    if (!hwnd_) return;
+    Layout();
+    UpdateTooltipRects();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void TabStrip::Layout() {
     tabRects_.clear();
     closeRects_.clear();
@@ -44,7 +77,13 @@ void TabStrip::Layout() {
     // 量字走唯一原语（ui::MeasureText 内部选字体并还原）
     HDC dc = GetDC(hwnd_);
 
-    const int margin = theme_->S(6);
+    // base = 栏缘到**形状外沿**的视觉留白；margin = 栏缘到**槽位**的留白。
+    // 经典样式的形状就是槽位本身（over=0），两者相等；斜切样式的形状左右各多伸
+    // over 像素（底部最宽），于是槽位要往里挪 over，形状外沿才正好落在 base 上。
+    // 两者的差只在斜切时非零，经典样式下这套算式退化成原来的值。
+    const int base = theme_->S(6);
+    const int over = ShapeMetrics().over;
+    const int margin = base + over;
     const int plusW = theme_->S(28);
     const int ovfW = theme_->S(26);
     const int gap = theme_->S(4);
@@ -156,7 +195,9 @@ void TabStrip::Layout() {
     // + 紧跟标签右缘：非溢出取内容末端 x，溢出取可视右缘（标签滚走后 x 在栏外，
     // 跟着它会把 + 一起带走）。minX/maxX 夹逼保证按钮完整落在栏内。
     const int tabsRight = overflow_ ? tabViewRight_ : x;
-    const int plusX = TabNewButtonX(tabsRight + gap, margin, rc.right - margin - plusW);
+    // + 要让开最后一个标签的**形状外沿**（槽位右缘 + over），否则斜切样式的
+    // 下摆会压到按钮上；上限仍按栏缘的 base 留白算（= 经典样式的原值）。
+    const int plusX = TabNewButtonX(tabsRight + over + gap, margin, rc.right - base - plusW);
     newRect_ = {plusX, 0, plusX + plusW, h};
     // » 在 + 的右边（溢出才有）。两者紧邻、不重叠：+ 右缘 + gap = » 左缘。
     ovfRc_ = overflow_ ? RECT{plusX + plusW + gap, 0, plusX + plusW + gap + ovfW, h} : RECT{};

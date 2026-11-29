@@ -9,6 +9,7 @@
 #include "app_commands.h"   // RunTerminal（面包屑段菜单的"在此打开终端"）
 #include "app_input_config.h"  // InputConfig 适配（输入端不直接依赖 Config，R15）
 #include "commands.h"
+#include "custom_file_list_async.h"   // 启动期首屏等齐（PumpUntilIdle）
 #include "kb_hook.h"        // 低层键盘钩子（救中文输入法吃掉的字母键）
 #include "mcp_stdio.h"      // --mcp-stdio：stdio ⇄ 命名管道 桥接
 #include "pane_ui.h"        // 双栏族：视图菜单接线 + 打勾状态（app_pane_chips.cpp）
@@ -120,118 +121,9 @@ void App::OnCreate() {
     win::RegisterClassOnce(kViewAreaClass, DefWindowProcW);
     LogDbg(L"[boot] OnCreate 开始（主题已初始化）");
 
-    // WS_CLIPSIBLINGS：导航树、两个文件视图、AI 面板和三条边界条现在全是
-    // viewArea_ 的兄弟窗口。没有这一位，某个内容窗口重绘时会把它上方的边界条
-    // 一起盖掉 —— 实测表现就是分隔线"悬浮一下就没了 / 时断时续"。
-    viewArea_ = CreateWindowExW(
-        0, kViewAreaClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0,
-        10, 10, hwnd_, nullptr, hInst_, nullptr);
-    theme_.ApplyToViewArea(viewArea_);
+    CreateChrome();
 
-    // 两条内容区边缘覆盖带。复用 viewArea 的窗口类和背景刷：它们只做一件事 ——
-    // 用内容底色盖住 Shell 视图在顶行/底行自己画的 0x646464 边框。
-    // 上下栏仍各自画 1px theme.line，于是每侧最终只留下那条线。
-    const DWORD coverStyle = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
-    viewTopCover_ = CreateWindowExW(0, kViewAreaClass, L"", coverStyle, 0, 0, 0, 0, viewArea_,
-                                    nullptr, hInst_, nullptr);
-    viewBottomCover_ = CreateWindowExW(0, kViewAreaClass, L"", coverStyle, 0, 0, 0, 0, viewArea_,
-                                       nullptr, hInst_, nullptr);
-
-    // 全局导航窗格：建在 viewArea 上、固定在左侧。它不属于任何窗格，所以双栏
-    // （左右或将来上下）都共用这一棵 —— 见 src/nav_pane.h 的说明。
-    // 点中节点 = 让**活动窗格**导航到那里（不是固定左栏），与命令/地址栏同源。
-    {
-        const int navW = Config::Get().s().navPaneWidth;
-
-        // 【建树时就用真实高度，不要再用占位值】
-        // 以前这里写死 100。那 100px 高的树会被**画出来**（NSTC 在 Create 内就
-        // 完成首次布局），探针 77 逐帧实测：显示前 treeH=80、节点 3、可见行 3、
-        // 这 3 行**全是空白**；300ms 后才变成 treeH=463、19 行、全部有图标。
-        // 用户看到的就是"图标还没渲染完"。
-        //
-        // 现在按与 Layout() 完全相同的公式先算 viewH（主窗口客户区减去
-        // 标签/导航/书签/状态四条栏），直接建成最终高度 —— 不存在"先矮后高"
-        // 的那一帧。公式必须与 Layout() 保持一致，否则会有 1~2px 的二次 Resize。
-        int viewH = 100;
-        {
-            RECT rc{};
-            if (GetClientRect(hwnd_, &rc) && rc.bottom > 0) {
-                const Settings& s = Config::Get().s();
-                // 与 Layout() 共用同一个公式（Theme::ChromeHeight）：两处各算一遍
-                // 是整个"启动第一帧树是空白"问题的成因，见 theme.h 的栏高令牌说明。
-                // 与 Layout() 同一口径：TabBarVisible 是唯一语义来源。
-                const bool showTabBar = TabBarVisible(s, tabSet_.Count());
-                viewH = rc.bottom - theme_.ChromeHeight(showTabBar, s.showNav, s.showBookmark,
-                                                        s.showStatus);
-                if (viewH < 100) viewH = 100;
-            }
-        }
-
-
-        // 【预取必须在建树**之前**起 —— 探针 81 实测】
-        // 预取线程跑 DiscoverExplorerRoots()，它内部会解析那 18 个 CLSID
-        // （AppendClsidRoot / OwnFolder 都解析过同一批 GUID）。也就是说它
-        // **顺便把第三方 shell 扩展加载热了**。
-        //
-        // 探针 81 实测这份预热的价值：
-        //   · 冷启动直接解析 17 个 CLSID = 151.7 ms
-        //   · 先让工作线程预热，主线程再解析 = 64.4 ms   （省 87 ms / 58%）
-        //   · 热极限（第二次解析）          = 43.7 ms
-        // 代价是工作线程那 155 ms —— 但它本来就在等、而且不占 UI 线程。
-        //
-        // 以前这行写在 Create **之后**：那时树已经按冷状态解析完 27 个根了，
-        // 预热的成果一点用不上（日志可见 [navPane 建树完成] 早于 [根清单 27 项]）。
-        // 提到前面后，NSTC Initialize 与建树两段 shell 调用就能吃到预热。
-        //
-        // 【配置里写了根就不要预取】发现结果只会被 ApplyDiscoveredRootsIfReady
-        // 丢掉（它尊重用户配置），预取就成了纯浪费的 461 ms + 18 次 DLL 绑定。
-        // 但**预热**对这个场景仍然有益（建树还是要解析配置里那些根），所以这里
-        // 只跳过"回填根集"，不跳过预热 —— 判据在回调里已经由
-        // ApplyDiscoveredRootsIfReady 自己处理，这里传回调即可。
-        if (Config::Get().s().navPaneRoots.empty()) {
-            navpane::PrefetchDefaultsAsync([this] {
-                if (hwnd_) PostMessageW(hwnd_, WM_APP_NAV_ROOTS_READY, 0, 0);
-            });
-            // explorer 里取消/新增侧边栏项改的是注册表，不会有 shell 事件告诉我。
-            // 监听配置子树；一有变化就重跑发现，再走同一个"根集就绪"消息换树。
-            navpane::StartRootChangeWatch([this] {
-                navpane::RefreshDefaultsAsync([this] {
-                    if (hwnd_) PostMessageW(hwnd_, WM_APP_NAV_ROOTS_READY, 0, 0);
-                });
-            });
-        }
-
-        if (navPane_.Create(viewArea_, theme_, navW, viewH)) {
-            LogDbg(L"[boot] navPane 建树完成");
-            navPane_.SetPickFn([this](const std::wstring& p) { NavigateActive(p, true); });
-            ApplyNavPane();   // 把配置里的根集套上去
-        } else {
-            LogDbg(L"[navpane] 原生导航树创建失败，退回无树模式（功能不受影响）");
-        }
-    }
-
-    tabStrip_.Create(hwnd_, theme_);
-    navBar_.Create(hwnd_, theme_);
-    bookmarkBar_.Create(hwnd_, theme_);
-    statusBar_.Create(hwnd_, theme_);
-    // 图标大小滑块：状态栏行右端，独立子窗口（见 status_zoom_slider.h）。
-    zoomSlider_.Create(hwnd_, theme_, id::kZoomSliderClass);
-    // 拖动 → 走命令总线（view.zoom.set），与 Ctrl+滚轮、视图菜单同一路径：
-    // 审计、前置检查、界面落地都只有一处。
-    zoomSlider_.SetOnChange([this](int iconPx) {
-        json::Value a = json::Value::MakeObject();
-        a.Set(L"iconPx", json::Value::MakeInt(iconPx));
-        CommandBus::Get().Invoke(CmdId::ViewZoomSet, Args::FromJson(a), Actor::Ui());
-        SyncZoomSlider();
-    });
-    LogDbg(L"[boot] 四条栏已创建");
-
-    // 三条可拖的布局边界（窗格间 / 导航|文件 / 文件|AI 面板）：
-    // 与窗格同父或与主窗口同父由 app_panes.cpp 决定 —— 它属于"布局"那一域，
-    // 不是四条栏的第五条（见 CreateSplitBars 的说明）。
-    CreateSplitBars();
-
-    navBar_.SetNavFn([this](const std::wstring& p) { NavigateActive(p, true); });
+    navBar_.SetNavFn([](const std::wstring& p) { return CommandBus::Get().InvokeLegacy(CmdId::NavGo, p, Actor::Ui()); }); navBar_.SetNavExFn([](const std::wstring& p, NavBar::NavTarget t) { json::Value a = json::Value::MakeObject(); a.Set(L"path", json::Value::MakeStr(p)); return CommandBus::Get().Invoke(t == NavBar::NavTarget::NewTab ? CmdId::TabNew : CmdId::FsOpenInNewWindow, Args::FromJson(a), Actor::Ui()); });
     // 离开地址编辑（Enter/Esc/Tab）后把焦点还回视图，否则热键/type-ahead 全哑。
     navBar_.SetRefocusFn([this] { FocusActiveView(); });
     // 导航按钮一律经 CommandBus，与双击/热键/序列走**同一条**路径：
@@ -248,7 +140,7 @@ void App::OnCreate() {
     // 直接操作视图会让"用户点了详细信息、重启后还是小图标"。
     // 菜单给的是 fvm+icon 组合，这里反查回预留下标再走命令。
     navBar_.SetViewFn([](int fvm, int iconPx) {
-        const int preset = ViewModeIndexFor(fvm, iconPx);
+        const int preset = viewmode::ModeIndexFor(fvm, iconPx);
         if (preset >= 0)
             CommandBus::Get().InvokeLegacy(CmdId::ViewMode, std::to_wstring(preset), Actor::Ui());
     });
@@ -336,7 +228,7 @@ void App::OnCreate() {
     // 分割条右键菜单走同一条命令总线 —— 前置检查、落盘、审计只有那一处。
     paneui::WireMenu(navBar_);
 
-    bookmarkBar_.SetNavigateFn([this](const std::wstring& p) { NavigateActive(p, true); });
+    bookmarkBar_.SetNavigateFn([](const std::wstring& p) { CommandBus::Get().InvokeLegacy(CmdId::NavGo, p, Actor::Ui()); });
     // 书签落盘失败（被外部改动 / 加载失败 / 文件被占用）时统一提示，
     // 见 App::NotifyBookmarkSave。回执挂在 Store 层，覆盖所有 Save 调用点
     // （书签栏 / 拖放 / 导入 / 命令面板），不再依赖某个控件转交。
@@ -439,6 +331,7 @@ void App::OnCreate() {
 
     SetTimer(hwnd_, kStatsTimer, 800, nullptr);
     ApplyDarkTitleBar(hwnd_, theme_.dark);
+    ApplyBackdrop(hwnd_, CurrentBackdropKind(), theme_.dark);  // 框延伸只在深色主题（浅色材质会洗没深色文字，见 app_layout.cpp 同处的说明）
     BuildSystemMenu();
     // 焦点观察：双栏下活动窗格跟随真实焦点（与"焦点从哪来"无关）。
     StartFocusWatch();
@@ -465,8 +358,10 @@ int App::Run(HINSTANCE hInst, const std::wstring& initialPath,
     // 它会花 375 ms 且发生在窗口可见之前，而右栏对第一眼没有贡献。
     // 【必须在第一次 NewTab 之前置位】启动路径上有两处 Activate
     // （NewTab 内部一次 + 会话恢复末尾一次），晚一处就漏一处。
-    // 置位是安全的：这段代码后面无条件 PostMessage(WM_APP_STARTUP_SETTLE)，
-    // 所以标志一定会被消费掉，不会留下"永远不建右栏"的状态。
+    // 置位是安全的：Run 末尾那条 `if (startupPending_) PostMessage(...)` 一定
+    // 成立 —— 置位是无条件的、中间没人清它，所以标志一定会被消费掉，不会留下
+    // "永远不建右栏"的状态。（注意那行是**条件式**投递，别照着写成"无条件"：
+    // 真有人在这里补一处 startupPending_ = false，那个条件就不成立了。）
     startupPending_ = true;
 
     // 启动标签：显式路径 > 上次会话 > 主目录
@@ -563,9 +458,40 @@ int App::Run(HINSTANCE hInst, const std::wstring& initialPath,
         LogDbg(L"[boot] ShowWindow 前 树=%ldx%ld", static_cast<long>(tr.right),
                static_cast<long>(tr.bottom));
     }
+
+    // ── 只留"必须在窗口出现前装好"的那一件：键盘钩子 ────────────────────
+    // 钩子救的是中文输入法把字母键吃成 VK_PROCESSKEY，装不上就退回原来的
+    // WM_KEYDOWN 路径，别的功能不受影响 —— 但它必须在本线程进入消息循环
+    // **之前**装好，否则启动后头几个键走的是旧路径。
+    //
+    // AI 通道 / 面板 / stdio **不在这里**：实测它们合计 141 ms
+    // （ai::StartServer 94 + aisvc::Start 47），而且都不依赖窗口可见 ——
+    // 通道是命名管道、node 是外部进程、面板默认收起（Panel::visible_ 初值
+    // false，WidthPx() 恒为 0，不影响布局）。原来排在这里是为了"别让消息泵
+    // 被推迟"，可它们本来就不需要泵；改到首帧之后做（见 WM_APP_STARTUP_SETTLE），
+    // 用户先看到完整首屏，这 141 ms 在消息循环里花。
+    kbhook::Start(GetCurrentThreadId(), hwnd_);
+
+    // ── 首屏等齐再显示 ────────────────────────────────────────────────
+    // 只泵消息、**不显示窗口**：把自绘列表的首次枚举等完（理由与上限见
+    // custom_file_list_async.h 的 PumpUntilIdle）。枚举在 worker 上早就完了，
+    // 差的是那条回投消息被 ShowWindow 之后的 200 ms 串行活挡在队列里。
+    CustomFileListPumpUntilIdle(300);
+    LogDbg(L"[boot] 首屏内容已就绪，准备显示");
+
+    // 【状态栏不能在这里刷 —— 实测会谎报"0 个对象"】
+    // 此刻 CurrentView() 已经非空（EBC 的 Initialize 建好了 view），但
+    // BrowseToIDList 的填充是**异步**的，GetItemCount 还是 0。于是
+    // `if (!view) return;` 那道守卫挡不住，状态栏把 0 当真值写上去，
+    // 用户看到 "0 个对象"，两秒后才跳成 "116 个对象" —— 比空着更糟。
+    // 正确时机是 WM_APP_STARTUP_SETTLE（首帧画完之后），见 app_wnd.cpp。
+
+    const ULONGLONG tShow = GetTickCount64();
     ShowWindow(hwnd_, SW_SHOW);
+    const ULONGLONG tUpd = GetTickCount64();
     UpdateWindow(hwnd_);
-    LogDbg(L"[boot] 窗口已显示");
+    LogDbg(L"[boot] 窗口已显示（ShowWindow %llu ms / UpdateWindow %llu ms）",
+           tUpd - tShow, GetTickCount64() - tUpd);
 
     // 首帧已落地：把启动期押后的活补上（双栏的右窗格视图）。
     //
@@ -583,39 +509,6 @@ int App::Run(HINSTANCE hInst, const std::wstring& initialPath,
     // 顺带让键盘（热键/type-ahead）从第一帧起就可用。
     FocusActiveView();
     LogDbg(L"[boot] 首次焦点已给出");
-
-    // AI 通道：标签就绪后才启（状态快照要能取到活动标签）。
-    // 默认开启；settings.json 的 aiEnabled=false 才关闭。
-    // 运行中改 aiEnabled 立即生效（WM_APP_SYNC_AI -> SyncAiChannel），无需重启。
-    SyncAiChannel();
-
-    // AI 面板：把 node 服务拉起来并创建面板宿主（此时管道名与令牌已在进程内，
-    // 直接交给服务，它不需要任何"发现"逻辑 —— 见 aichat_service.h）。
-    // 放在 SyncAiChannel 之后：服务要连的正是刚启动的那条管道。
-    InitAiPanel();
-
-    // MCP over stdio（--mcp-stdio）：把 stdin/stdout 接到上面那条命名管道上，
-    // 让标准 MCP 客户端能直接驱动本程序。
-    //
-    // 【为什么放在 SyncAiChannel 之后】桥接要连的正是刚启动的管道；
-    // 顺序反了就可能连到一个还没建好的名字。
-    // 【为什么独立于 aiEnabled 开关】stdio 是**进程启动方式**（客户端拉起我们），
-    // 不是"要不要 AI"：客户端既然用 stdio 拉起本进程，就说明它要 AI 通道。
-    // 所以它在 App::Run 里无条件起（Requested() 内部自己判断命令行），
-    // 不随运行中热插拔的 aiEnabled 反复起停。
-    mcpstdio::Start(hwnd_);
-
-    // 低层键盘钩子：救「中文输入法把字母键吃成 VK_PROCESSKEY」这件事。
-    //
-    // 【为什么必须开】实测：中文输入法下按 g，宿主收到的是 WM_KEYDOWN(vk=0xE5)，
-    // 应用根本拿不到真实 vk —— 序列键、字母热键全部按不出来，
-    // 弹窗也不会出现（宿主日志里连一行都没有）。
-    // 原版 exbar.cpp 用 WH_KEYBOARD_LL 解决：钩子跑在输入法之前，
-    // 拿到真实 vk 并把键吞掉（输入法看不见 → 不会弹拼音候选框），再投给 UI 线程。
-    //
-    // 【装不上怎么办】Start 失败就退回原来的 WM_KEYDOWN 路径 ——
-    // 行为与装钩子前一致（字母仍然按不出来，但别的功能不受影响）。
-    kbhook::Start(GetCurrentThreadId(), hwnd_);
 
     // 钩子吞掉的键，若输入路由没消费，要还回焦点窗口（例：文件视图的 type-ahead）。
     // 计数表标出「这些 vk 的 WM_KEYDOWN 是我们自己塞回去的，别再走一次输入路由」。
@@ -666,12 +559,12 @@ int App::Run(HINSTANCE hInst, const std::wstring& initialPath,
             // 弹窗没开 → 不消费，字符照常发给视图/编辑框。
             if (input_.HandleChar(static_cast<wchar_t>(msg.wParam))) continue;
         } else if (msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL) {
-            // 滚轮：光标在序列弹窗上时归弹窗（派发之前截住，否则滚的是
-            // 弹窗背后的文件视图）。其余情况不消费，走各自的控件。
+            // 滚轮只发给**焦点窗口**，与光标位置无关。光标压在某个自绘层上而焦点
+            // 在别处时它收不到，宿主在派发前按光标位置转交 —— 三个层同一手法，
+            // 顺序 = 由内向外（弹层 → 书签栏 → 文件列表）。
             if (input_.HandleWheel(msg.message, msg.wParam, msg.lParam)) continue;
-            // 书签栏同理：滚轮只发给焦点窗口，光标悬在书签栏上时它收不到 ——
-            // 宿主在派发之前按光标位置转交（与上面序列弹层同一手法）。
             if (bookmarkBar_.HandleWheelAt(msg.message, msg.wParam, msg.lParam)) continue;
+            if (HandleCustomWheel(msg.message, msg.wParam, msg.lParam)) continue;
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -782,7 +675,6 @@ void App::OnDestroy() {
     KillTimer(hwnd_, kStatsTimer);
     KillTimer(hwnd_, kAiTimer);
     KillTimer(hwnd_, kSessionTimer);
-    KillTimer(hwnd_, kViewRefreshTimer);
     // 先停 stdio 桥接：它可能正阻塞在 stdin 上，要靠 CancelSynchronousIo 唤醒。
     // 放在 ai::StopServer() 前面，让桥接线程在管道还在的时候干净地退出。
     mcpstdio::Stop();
@@ -937,16 +829,9 @@ void App::ToggleAiPanel() {
     Layout();   // 宽度变了，文件区可用宽度随之改变
 }
 
-void App::FocusActiveView() {
-    // 活动窗格的容器窗口本身就是 tab view（ShellView::hwnd）：焦点给它，
-    // shell 内部视图会接过键盘（type-ahead、方向键、Delete 都由 shell 处理）。
-    HWND target = ActiveShellViewHost() ? ActiveShellViewHost()->hwnd() : nullptr;
-    if (!target) {
-        if (viewArea_) SetFocus(viewArea_);
-        return;
-    }
-    SetFocus(target);
-}
+// FocusActiveView() 的实现在 app_custom_file_list.cpp：它必须知道"自绘层盖着时
+// 焦点要给自绘层"，而那份知识属于自绘列表的接线；放这里既跨了职责边界，
+// 又顶在这条文件的 500 行记账线上。
 
 void App::OpenExternal(const std::wstring& path, const std::wstring& selectTarget) {
     if (path.empty()) return;

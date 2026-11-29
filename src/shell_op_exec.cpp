@@ -3,7 +3,20 @@
 namespace shellopexec {
 namespace {
 
-// IFileOperationProgressSink：只为"数失败"而存在。
+// 取项的解析名（SIGDN_DESKTOPABSOLUTEPARSING）。
+//
+// 为什么用解析名而不是显示名：显示名受"隐藏扩展名"设置影响、还可能被截断；
+// 解析名是**唯一**且与我们排进队列时用的路径同源，调用方才能按路径对号入座。
+std::wstring ParsingName(IShellItem* item) {
+    if (!item) return std::wstring();
+    PWSTR p = nullptr;
+    if (FAILED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &p)) || !p) return std::wstring();
+    std::wstring s(p);
+    CoTaskMemFree(p);
+    return s;
+}
+
+// IFileOperationProgressSink：数失败 + 记逐项成败的路径。
 //
 // 为什么必须装它：PerformOperations 返回 S_OK、GetAnyOperationsAborted 为 FALSE
 // 只代表"用户没点取消"。个别项失败（文件被占用、权限不足、路径过长）时
@@ -40,41 +53,42 @@ public:
         ++attempted_;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT hr,
+    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem* psiItem, LPCWSTR, HRESULT hr,
                                              IShellItem*) override {
-        return Note(hr);
+        return Note(hr, psiItem);
     }
     HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override {
         ++attempted_;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hr,
-                                           IShellItem*) override {
-        return Note(hr);
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem* psiItem, IShellItem*, LPCWSTR,
+                                           HRESULT hr, IShellItem*) override {
+        return Note(hr, psiItem);
     }
     HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override {
         ++attempted_;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hr,
-                                           IShellItem*) override {
-        return Note(hr);
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem* psiItem, IShellItem*, LPCWSTR,
+                                           HRESULT hr, IShellItem*) override {
+        return Note(hr, psiItem);
     }
     HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem*) override {
         ++attempted_;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem*, HRESULT hr,
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem* psiItem, HRESULT hr,
                                              IShellItem*) override {
-        return Note(hr);
+        return Note(hr, psiItem);
     }
     HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override {
         ++attempted_;
         return S_OK;
     }
+    // NewItem 没有"源项"，能对号入座的是**新建出来的那个**。
     HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT hr,
-                                          IShellItem*) override {
-        return Note(hr);
+                                          IShellItem* psiNewlyCreated) override {
+        return Note(hr, psiNewlyCreated);
     }
     HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
@@ -84,12 +98,19 @@ public:
     unsigned attempted() const { return attempted_; }
     unsigned failed() const { return failed_; }
     HRESULT firstFail() const { return firstFail_; }
+    const std::vector<std::wstring>& done() const { return doneNames_; }
+    const std::vector<std::wstring>& failedNames() const { return failedNames_; }
 
 private:
-    HRESULT Note(HRESULT hr) {
+    // 唯一的逐项记账点。item 可能为 nullptr（某些 shell 实现不给），
+    // 那时只数个数、不记名 —— 空串不会误配任何路径（调用方按相等匹配）。
+    HRESULT Note(HRESULT hr, IShellItem* item) {
         if (FAILED(hr)) {
             ++failed_;
             if (SUCCEEDED(firstFail_)) firstFail_ = hr;
+            failedNames_.push_back(ParsingName(item));
+        } else {
+            doneNames_.push_back(ParsingName(item));
         }
         return S_OK;
     }
@@ -98,6 +119,8 @@ private:
     unsigned attempted_ = 0;
     unsigned failed_ = 0;
     HRESULT firstFail_ = S_OK;
+    std::vector<std::wstring> doneNames_;
+    std::vector<std::wstring> failedNames_;
 };
 
 }  // namespace
@@ -194,7 +217,11 @@ bool Op::QueueNewItem(IShellItem* destFolder, DWORD attrs, const wchar_t* name) 
     return NoteQueue(op_->NewItem(destFolder, attrs, name, nullptr, nullptr), name ? name : L"");
 }
 
-bool Op::Commit(std::wstring* why) {
+bool Op::Commit(std::wstring* why, ItemOutcome* outcome) {
+    if (outcome) {
+        outcome->done.clear();
+        outcome->failed.clear();
+    }
     if (!op_) {
         if (why) *why = L"文件操作对象未就绪";
         return false;
@@ -227,12 +254,26 @@ bool Op::Commit(std::wstring* why) {
 
     const HRESULT hr = op_->PerformOperations();
 
+    // 收尾只有一处：摘接收器 + 把逐项结果抄出去 + 放掉。
+    //
+    // 【为什么必须抄出去再放】接收器是 new 出来的（Advise 只加引用），
+    // 一 Release 里面的路径表就没了。而**每条**失败路径（取消/中止/部分失败）
+    // 都需要这份表来告诉调用方"哪几项没做成"—— 以前三个分支各写一遍
+    // Unadvise+Release，漏抄一处就是"取消之后不知道哪些项已经完成"。
+    auto finish = [&]() {
+        if (outcome) {
+            outcome->done = sink->done();
+            outcome->failed = sink->failedNames();
+        }
+        if (cookie) op_->Unadvise(cookie);
+        sink->Release();
+    };
+
     // ① PerformOperations
     if (FAILED(hr)) {
         if (why) *why = L"文件操作失败（HRESULT=0x" + HexHr(hr) + L"）";
         LogDbg(L"[shellopexec] PerformOperations 失败 hr=0x%08X", static_cast<unsigned>(hr));
-        if (cookie) op_->Unadvise(cookie);
-        sink->Release();
+        finish();
         return false;
     }
 
@@ -241,15 +282,15 @@ bool Op::Commit(std::wstring* why) {
     const HRESULT hr2 = op_->GetAnyOperationsAborted(&aborted);
     if (FAILED(hr2)) {
         if (why) *why = L"文件操作状态查询失败";
-        if (cookie) op_->Unadvise(cookie);
-        sink->Release();
+        finish();
         return false;
     }
     if (aborted) {
         // S_OK 但 aborted=TRUE：用户点了取消，或目标在过程中消失。
+        // 此时 done 里是"取消前已经做完的项"，未轮到的项两张表里都没有 ——
+        // 批量调用方必须按"不在 done 即失败"处理。
         if (why) *why = L"文件操作被中止（目标可能被占用或已消失）";
-        if (cookie) op_->Unadvise(cookie);
-        sink->Release();
+        finish();
         return false;
     }
 
@@ -257,8 +298,7 @@ bool Op::Commit(std::wstring* why) {
     const unsigned failedItems = sink->failed();
     const unsigned attempted = sink->attempted();
     const HRESULT firstItemFail = sink->firstFail();
-    if (cookie) op_->Unadvise(cookie);
-    sink->Release();
+    finish();
 
     if (failedItems > 0) {
         std::wstring detail = L"文件操作部分失败（" + std::to_wstring(failedItems) + L" / " +

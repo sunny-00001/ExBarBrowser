@@ -12,9 +12,12 @@
 // 导航栏不持有副本 —— 只算锚点并把点击转给 App（与"设置…""选择详细信息…"同一套路）。
 #include "nav_bar.h"
 
+#include <algorithm>
+
 #include "nav_metrics.h"
 #include "platform_win.h"
 #include "ui_draw.h"
+#include "centered_edit.h"
 
 namespace {
 
@@ -24,6 +27,16 @@ WNDPROC g_oldSearchProc = nullptr;
 
 LRESULT CALLBACK NavBar::SearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     auto* self = GetThis<NavBar>(GetParent(h));
+    // 焦点变化只做一件事：重画本栏（搜索框底色跟随焦点，见 DrawSearchBox）。
+    // 不接这两个消息的话，失焦后底色会停在 editBg 上直到下次因别的原因重绘 ——
+    // 用户看到的是"焦点已经点走了，搜索框还是亮的"。
+    // 不 return：原生 EDIT 自己也要处理焦点（插入符显示/隐藏）。
+    if ((m == WM_SETFOCUS || m == WM_KILLFOCUS) && self) {
+        self->searchFocused_ = (m == WM_SETFOCUS);
+        if (self->hwnd()) InvalidateRect(self->hwnd(), nullptr, FALSE);
+        // 子窗口自己也要重画：它的底色由 WM_CTLCOLOREDIT 现取，不重画就还是旧画刷。
+        InvalidateRect(h, nullptr, TRUE);
+    }
     if (m == WM_KEYDOWN && self) {
         if (w == VK_RETURN) {
             self->CommitSearch();
@@ -49,11 +62,11 @@ LRESULT CALLBACK NavBar::SearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 void NavBar::SearchCreate() {
-    search_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10,
-                              10, hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    // 与地址框同规格：走共享组件（ES_MULTILINE + EM_SETRECT 垂直定位），
+    // Enter/Esc/Tab 已在 SearchProc 里拦下，不会被多行 EDIT 吃掉。
+    search_ = ui::edit::Create(hwnd_, *theme_, 0);
     if (!search_) return;
-    SendMessageW(search_, WM_SETFONT, reinterpret_cast<WPARAM>(theme_->font), TRUE);
-    win::ThemeControl(search_, theme_->dark, L"CFD");
+    ui::edit::ApplyTheme(search_, theme_->dark);
     // 提示文本用 EM_SETCUEBANNER：不占内容，用户一打字就消失（不是真值）。
     SendMessageW(search_, EM_SETCUEBANNER, TRUE,
                  reinterpret_cast<LPARAM>(L"搜索（回车执行，Esc 取消）"));
@@ -74,34 +87,51 @@ void NavBar::LayoutSearch(int fieldRight, int fy, int fieldH, int lineH) {
         // 窗口太窄：整体收起（地址框优先 —— 那是每天用几十次的那个）。
         searchShown_ = false;
         searchRc_ = {};
+        searchFrameRc_ = {};
+        searchSelRc_ = {};
         searchMenuRc_ = {};
         searchHistRc_ = {};
         ShowWindow(search_, SW_HIDE);
         return;
     }
     searchRc_ = {boxLeft, fy, fieldRight, fy + fieldH};
+    // 28 → 缩 1px → 26 → 缩 1px → 24，与地址框同规格。
+    const int frameInset = theme_->S(kFrameInset96);
+    searchFrameRc_ = {searchRc_.left, searchRc_.top + frameInset,
+                      searchRc_.right, searchRc_.bottom - frameInset};
+    const int selInset = theme_->S(kSelInset96);
+    searchSelRc_ = {searchFrameRc_.left, searchFrameRc_.top + selInset,
+                    searchFrameRc_.right, searchFrameRc_.bottom - selInset};
     searchShown_ = true;
 
-    const int inset = theme_->S(2);
+    // 两条带按"图标上下内边距 4px"内缩（96dpi）：带高 = 24 - 2*4 = 16px，
+    // 正好等于文字行高，放大镜（iconSmall 16px）上下各留 4px —— 与地址框同规格。
+    // 带落在**内腔**（searchSelRc_，24px）而不是 26 外框：外框含 1px 边框，
+    // 带若按外框算会高出内容行半截。
+    // 用 S() 不用 SFloor()：4px 是整块内边距，125% 下 4→5px 是正确缩放。
+    const int inset = theme_->S(kIconVPad96);
     const int btnZone = theme_->S(kSearchBtnZone96);
     const int histZone = theme_->S(kSearchHistZone96);
     const int gap = theme_->S(kSearchGap96);
     // 左带：放大镜（点开「搜索范围」）
-    searchMenuRc_ = {searchRc_.left + inset, searchRc_.top + inset,
-                      searchRc_.left + btnZone, searchRc_.bottom - inset};
-    // 右带：历史下拉（点开「搜索历史」）
-    searchHistRc_ = {searchRc_.right - inset - histZone, searchRc_.top + inset,
-                      searchRc_.right - inset, searchRc_.bottom - inset};
+    searchMenuRc_ = {searchRc_.left + inset, searchSelRc_.top + inset,
+                      searchRc_.left + btnZone, searchSelRc_.bottom - inset};
+    // 右带：历史下拉。高亮格上下右贴齐搜索框边框 —— 原矩形按"图标内边距 4px"
+    // 内缩，悬浮时高亮块与边框之间露出底色缝（用户报的"上下边及右边有间隙"）。
+    // 左缘保持不动：EDIT 的右边界由它算；箭头仍居中在贴边后的格里。
+    // 贴的是 searchFrameRc_（描边框内沿），边框最后由 Paint 描在高亮之上。
+    searchHistRc_ = {searchRc_.right - inset - histZone, searchFrameRc_.top,
+                     searchFrameRc_.right, searchFrameRc_.bottom};
 
-    // 输入条：夹在两条带之间。行高取 Layout 的实测值（与地址框同源），
-    // 再按同一居中原语放进框里 —— 两个框并排时字基线才齐、选中才不跳。
-    const RECT lineRc = ui::CenteredLineRect(searchRc_, lineH);
-    const int editLeft = searchMenuRc_.right + theme_->S(2);
+    // 与地址框同规格：EDIT 占满内腔高，文字行由共享组件垂直居中。
+    const int hInset = std::max(theme_->S(kSelInset96), theme_->radiusField());
+    const int editLeft = searchMenuRc_.right + hInset;
     const int editRight = searchHistRc_.left - gap;
-    const int eW = editRight - editLeft;
+    int eW = editRight - editLeft;
+    if (eW < 0) eW = 0;
     ShowWindow(search_, SW_SHOW);
-    MoveWindow(search_, editLeft, lineRc.top, eW > 0 ? eW : 0,
-               lineRc.bottom - lineRc.top, TRUE);
+    const int innerH = searchSelRc_.bottom - searchSelRc_.top;
+    ui::edit::Place(search_, editLeft, searchSelRc_.top, eW, innerH, lineH);
 }
 
 void NavBar::CommitSearch() {

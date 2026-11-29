@@ -80,10 +80,35 @@ public:
     // cap 是快照能携带的上限（防全选上万项撑爆管道响应）；返回选中总数 ——
     // out.size() < 返回值即发生截断。与 SelectedCount 同一条枚举路径，不出两份口径。
     unsigned SelectionPaths(unsigned cap, std::vector<SelectionItem>& out);
+    // 选中集的**廉价指纹**：对选中项的子 PIDL 字节做 FNV-1a，并把数量折进去。
+    //
+    // 【为什么不比路径】自绘列表要判断"shell 的选中变了没有"，可又不能每 120ms
+    // 枚举一遍路径 —— 每条都要 SHCreateItemWithParent + GetDisplayName（解析 shell
+    // 项、拼字符串），全选上万项时那是上万次，UI 线程会直接卡住。只取子 PIDL
+    // 字节则是"一次小分配 + 拷贝"，便宜一个量级。
+    //
+    // 【为什么不能只比数量】实测反例：`file.select.pattern` 先选 alpha 再选 beta，
+    // 数量始终是 1、焦点项（标记项）也还停在 alpha，只比数量就完全看不出变化，
+    // 界面会一直高亮 alpha。
+    //
+    // cap：最多取前 cap 条参与哈希。数量本身也折进结果，所以"选中变多/变少"
+    // 一定可见；只有"超过 cap 条且条数不变、只是换了哪几条"才可能撞车。
+    unsigned long long SelectionHash(unsigned cap);
+    // 焦点项（"标记项"）的路径；选中集为空或没有标记项时为空。
+    // `IFolderView::GetSelectionMarkedItem` 给的是**视图下标**，再用 `Item()` 换 PIDL。
+    std::wstring SelectionMarkedPath();
     // 恢复选中（会话重启）：逐条解析路径并 SelectItem。尽力语义 ——
     // 目录内容已变时部分条目会静默失败，不报错不阻塞启动。
     void SelectPaths(const std::vector<std::wstring>& paths);
     void ApplyTheme();
+    // 主题两阶段切换是否停在"已拆、待重建"（App 据此把重建押到消息循环里补）。
+    bool themeSuspended() const { return themeSuspended_; }
+    // 换容器窗口时把"盖在 shell 上的自绘层"搬过去（App 注入，见 SetupCustomFileView）。
+    // ShellView 不知道那层是什么，只负责在正确的时机回调它：新容器建好时一次，
+    // EBC 建好之后再压回顶层一次。
+    void SetOverlayReorderFn(std::function<void(HWND)> fn) {
+        overlayReorderFn_ = std::move(fn);
+    }
     void EraseBackground(HDC dc, const RECT& rc);  // 容器窗口 WndProc 用
 
     // 统计 / 排序 / 分组 / 文件操作都基于当前 IShellView（返回已 AddRef，调用方 Release）
@@ -159,6 +184,13 @@ public:
     // 导航完成后 shell 可能异步重建预览窗格，延后一拍再校正。
     void ReapplyPreviewPane();
     static constexpr UINT_PTR kPreviewReapplyTimer = 2;
+    // 原生 shell 的竖直滚动条要自绘（见 shell_scrollbar.h）。DirectUI 是在内容
+    // 加载过程中才建那个 ScrollBar 窗口的，OnViewCreated 那一刻可能还没有它 ——
+    // 用短定时器补挂几次；挂上/次数用完就停，不会常驻。
+    void ScheduleScrollbarPaint();
+    void OnScrollbarPaintTimer();
+    static constexpr UINT_PTR kScrollbarPaintTimer = 6;
+    int scrollbarTries_ = 0;
     // 主题重建后的视图模式/选中项恢复：OnViewCreated 早于 GetCurrentView 就绪，
     // 必须延迟几拍重试，否则状态回灌会被静默丢掉。
     bool RestoreThemeState();
@@ -182,6 +214,15 @@ public:
     static constexpr UINT_PTR kSearchViewTimer = 3;
     // 定时器回调（容器窗口的 WM_TIMER）：等搜索结果视图就位后补设详细信息。
     void OnSearchViewTimer();
+
+    // P0：导航成功后按视图模式策略重套档位。
+    //
+    // 【为什么要等】与搜索视图同理：OnNavigationComplete 时 GetCurrentView 可能
+    // 还指着旧视图，此刻设模式会改错对象。挂短定时器，等"视图当前目录 == path_"
+    // 再套用 —— 判据与 OnSearchViewTimer 同一口径（SIGDN_DESKTOPABSOLUTEPARSING）。
+    void EnsureViewMode(int modeIndex);
+    static constexpr UINT_PTR kViewModeTimer = 5;
+    void OnViewModeTimer();
     // 当前 IExplorerBrowser 是按哪一套深浅色建的。进程级 PreferredAppMode
     // 切换后，旧 EBC 不会跟着换色，只能重建（见 ApplyTheme 的说明）。
     int themeDarkApplied_ = 0;
@@ -240,6 +281,8 @@ private:
     PIDLIST_ABSOLUTE queuedPidl_ = nullptr;  // 同上，PIDL 形式（搜索导航）
     PIDLIST_ABSOLUTE searchPidl_ = nullptr;   // 等就位的搜索结果文件夹（详情视图用）
     int searchViewTicks_ = 0;
+    int pendingViewMode_ = -1;  // P0：导航后待重套的档位，-1 = 无
+    int viewModeTicks_ = 0;     // P0：重套等待拍数
     std::wstring abandonedPath_;  // 重放耗尽时放弃的目标（迟到完成时只记日志）
     int replayTries_ = 0;
     bool viewReady_ = false;
@@ -247,6 +290,8 @@ private:
     NavFn navFn_;
     MouseSink mouseSink_;
     std::function<void()> failFn_;
+    // 换容器时的自绘层接管（见 SetOverlayReorderFn）。
+    std::function<void(HWND)> overlayReorderFn_;
     // 导航守卫（见 SetNavGuard）。返回 false 取消本次导航。
     std::function<bool(const std::wstring&)> navGuard_;
     ActivateFn activateFn_;

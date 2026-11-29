@@ -29,18 +29,12 @@ ico::IconId ModeIcon(const std::wstring& mode) {
     return ico::IconId::Keyboard;
 }
 
-// 面板底色 × 面板文字按比例混合（滚动条槽 / 滑块用；与原版 mix 口径一致）。
-COLORREF Mix(COLORREF a, COLORREF b, int ratio) {
-    return RGB(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * ratio / 256,
-               GetGValue(a) + (GetGValue(b) - GetGValue(a)) * ratio / 256,
-               GetBValue(a) + (GetBValue(b) - GetBValue(a)) * ratio / 256);
-}
-
 }  // namespace
 
 void SequenceOverlay::Paint(HWND h) {
     const seqov::Metrics& m = metrics_;
-    ui::PaintBuffered(h, theme_->listBg, [&](HDC mem, const RECT& rc) {
+    ui::PaintBuffered(h, SurfaceBackgroundFill(*theme_, theme_->listBg),
+                      [&](HDC mem, const RECT& rc) {
         const int totalRows = static_cast<int>(filtered_.size());
         const int viewRows = ViewRows();
         const int listH = m.rowH * viewRows;
@@ -200,7 +194,7 @@ void SequenceOverlay::Paint(HWND h) {
 
         // ---- 输入区（列表正下方，Listary 风格）：独立底色 + 顶部分隔线 ----
         const RECT ir{0, listH, m.winW, listH + m.bufH};
-        ui::FillRectColor(mem, ir, theme_->editBg);
+        ui::FillRectColor(mem, ir, SurfaceBackgroundFill(*theme_, theme_->editBg));
         ui::DrawSeparator(mem, RECT{ir.left, ir.top, ir.right, ir.top + 1}, false, theme_->line);
 
         // 图标：当前模式的芯片。
@@ -263,7 +257,9 @@ void SequenceOverlay::Paint(HWND h) {
         // ---- 滚动条（内容超出一屏才有）----
         if (scrollable) {
             RECT slot{cols.right, 0, m.winW, listH};
-            ui::FillRectColor(mem, slot, Mix(theme_->listBg, theme_->text, 4));
+            // 槽 / 滑块 = 列表底往文字色方向混。比例走 ui::MixColor（全工程唯一的
+            // 颜色混合实现），这里原来是本文件里的第三份 Mix，且按 /256 取比例。
+            ui::FillRectColor(mem, slot, ui::MixColor(theme_->text, theme_->listBg, 2));
             // 滑块：高度按内容比例，最小 30px；位置按滚动偏移。
             const int maxScroll = contentH - listH;
             int thumbH = contentH > 0 ? listH * listH / contentH : listH;
@@ -275,10 +271,11 @@ void SequenceOverlay::Paint(HWND h) {
                                    : 0;
             RECT thumb{slot.left + m.scrollPadL, thumbY, slot.right - m.scrollPadR,
                        thumbY + thumbH};
-            ui::FillRectColor(mem, thumb, Mix(theme_->listBg, theme_->text, 64));
+            ui::FillRectColor(mem, thumb, ui::MixColor(theme_->text, theme_->listBg, 25));
         }
 
         // ---- 外边框（1px）----
-        ui::FrameRectColor(mem, RECT{0, 0, rc.right - 1, rc.bottom - 1}, theme_->panelBorder);
+        ui::FrameRoundColor(mem, RECT{0, 0, rc.right, rc.bottom}, theme_->radiusPopup(),
+                             theme_->panelBorder);
     });
 }

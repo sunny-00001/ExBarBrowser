@@ -1,11 +1,15 @@
 // 导航栏的交互动作：地址编辑 / Tab 补全 / 面包屑、历史、折叠、段菜单。
 // （从 nav_bar.cpp 拆出；视图菜单一族另见 nav_bar_view_menu.cpp）
 #include "nav_bar.h"
+#include "config.h"   // navBarEditCaretAtEnd：进入编辑时全选 / 光标末尾的开关
+#include "shell_command.h"  // 命令/程序分流必须在相对解析之前（见 CommitEdit）
 #include "str.h"
 
 #include "folder_tree.h"
 #include "icon_resolve.h"
 #include "menu.h"
+#include "nav_pane.h"        // navpane::PathOfItem：命名空间路径归一化的唯一出口
+#include "nav_pane_root.h"   // 导航树根集（与左侧导航窗格同一份定义）
 #include "popup_toggle.h"
 #include "text_file.h"
 
@@ -25,6 +29,37 @@ std::wstring LabelFor(const std::wstring& path) {
     return ico::DisplayName(path);
 }
 
+// 左侧导航树的根集转成弹层树节点：首个分隔符（折叠钮）点开后弹出的列表
+// 与导航树同源 —— 同一份 RootSpec::Defaults、同一套路径归一化、同一份图标缓存。
+// 以前这里只给 folder_tree::Children(nav::kThisPc)，第一层光秃秃一列驱动器，
+// 既不体现导航树的"主文件夹 / 此电脑 / 网络…"，点命名空间项也导航不过去。
+std::vector<TreeNode> NavTreeRootNodes() {
+    std::vector<TreeNode> out;
+    for (const auto& spec : navpane::RootSpec::Defaults()) {
+        // 与 NavPane::RebuildRoots 同一口径：发现层留下 PIDL 时从字节重建，
+        // 省掉一次 shell 解析名绑定（第三方网盘扩展那 280ms 就省在这里）。
+        IShellItem* item = spec.pidl.empty() ? nullptr : navpane::ItemFromPidlBytes(spec.pidl);
+        if (!item) item = navpane::ItemFromRootSpec(spec);
+        if (!item) continue;
+
+        // 路径必须走 PathOfItem（补 shell: 前缀），否则主页等命名空间点下去
+        // 会被 shell 以 E_INVALIDARG 拒绝 —— 与左侧树节点点击同一出口。
+        const std::wstring path = navpane::PathOfItem(item);
+        PWSTR raw = nullptr;
+        std::wstring label;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &raw)) && raw) {
+            label = raw;
+            CoTaskMemFree(raw);
+        }
+        item->Release();
+        if (path.empty()) continue;
+        if (label.empty()) label = spec.label.empty() ? path : spec.label;
+        out.push_back({label, path, ico::Cached(path, true), 0, -1, {}, true, false, false,
+                       ico::IconId::Folder});
+    }
+    return out;
+}
+
 }  // namespace
 
 void NavBar::BeginEdit() {
@@ -33,7 +68,15 @@ void NavBar::BeginEdit() {
     SetWindowTextW(edit_, model_.AddressText().c_str());
     ShowWindow(edit_, SW_SHOW);
     SetFocus(edit_);
-    SendMessageW(edit_, EM_SETSEL, 0, -1);
+    // 默认整条全选：Ctrl+L / 点击地址栏后直接输路径即整条替换，与 Explorer 同口径。
+    // 设置项 navBarEditCaretAtEnd 打开时改为光标落末尾，供"在原路径后追加一层"的手感。
+    // 读取点现读配置（config_apply 里是纯数据，下一次进入编辑即生效）。
+    if (Config::Get().s().navBarEditCaretAtEnd) {
+        const int n = GetWindowTextLengthW(edit_);
+        SendMessageW(edit_, EM_SETSEL, static_cast<WPARAM>(n), static_cast<LPARAM>(n));
+    } else {
+        SendMessageW(edit_, EM_SETSEL, 0, -1);
+    }
     Layout();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -64,21 +107,51 @@ std::wstring NavBar::AddressOfEdit() const {
     return s;
 }
 
-void NavBar::CommitEdit() {
+void NavBar::CommitEdit(NavTarget target) {
     if (!editing_) return;
-    // 用户输入 → 路径，两步都是**纯语义**，都在唯一入口里：
-    //   1. nav::FromUserText —— 剥引号 / 去首尾空白 / 正斜杠归一。
-    //      "资源管理器 → 复制为路径"给的是带引号的 `"C:\Program Files"`，
-    //      直接丢给 shell 会 E_INVALIDARG（症状："粘贴路径回车没反应"）。
-    //   2. ico::ParsingPath —— 友好名 → 解析串。命名空间（此电脑/回收站）在
-    //      地址栏里显示的是**友好名**，用户回车交回来的也是它；
-    //      而 SHCreateItemFromParsingName("此电脑") 必然失败。
-    //      这条以前一直缺，所以地址栏里对命名空间回车是死的。
+    // raw 保留正斜杠（FromUserTextRaw 只 trim + 剥引号）：URL / 命令参数靠 `/`。
+    // pathText 走 Normalize（正斜杠转反斜杠）—— 只有真当路径时才用。
+    const std::wstring raw = nav::FromUserTextRaw(AddressOfEdit());
     std::wstring text = nav::FromUserText(AddressOfEdit());
-    EndEdit(true);  // 先还焦点：后续导航/弹框都不该让键盘停在 EDIT 上
-    if (text.empty() || text == model_.AddressText()) return;
-    text = ico::ParsingPath(text);
-    if (onNavigate_) onNavigate_(text);
+    // 文本没变时：裸 Enter 直接收摊；但修饰回车仍要派发（Ctrl+Enter 想在当前
+    // 目录开新标签、Shift+Enter 开新窗口，不改文本是常见用法），不能被吞。
+    if (text.empty() || (target == NavTarget::Current && text == model_.AddressText())) {
+        EndEdit(true);
+        return;
+    }
+    // 命令/程序分流：判据必须在 FromUserText 的 Normalize **之前**（见上）。
+    // Explorer 语义是**路径优先**：当前目录下真有同名文件夹/文件时先当路径，
+    // 否则才当命令 —— 否则用户敲子目录名 `sub` 会被当成程序执行。
+    const shellcmd::Command cmd = shellcmd::Parse(raw);
+    bool isCommand = cmd.isCommand;
+    if (isCommand && cmd.file.find_first_of(L"\\:") == std::wstring::npos) {
+        // 裸名（URL 的 file 含 ":"，已排除）：当前目录存在同名项 → 让位给路径。
+        std::wstring probe = model_.path();
+        if (!probe.empty() && !nav::IsNamespace(probe)) {
+            if (probe.back() != L'\\') probe += L'\\';
+            if (tf::Exists(probe + cmd.file)) isCommand = false;
+        }
+    }
+    if (isCommand) {
+        text = raw;  // 命令原文（含 / 参数、URL）不经过任何路径变换
+    } else {
+        text = ico::ExpandEnvironment(text);
+        text = nav::ResolveRelative(model_.path(), text);
+        text = nav::Normalize(text);
+        text = ico::ParsingPath(text);
+    }
+    // 修饰回车：Ctrl+Enter → 新标签，Shift+Enter → 新窗口；其余仍走当前标签。
+    // 扩展回调没接时一律退回 NavFn —— 不能因为宿主没绑就吞掉一次提交。
+    // 导航失败时保留编辑框原文让用户直接改（App 侧 ReportNavFailure 已弹框）。
+    bool ok;
+    if (target != NavTarget::Current && onNavigateEx_)
+        ok = onNavigateEx_(text, target);
+    else
+        ok = !onNavigate_ || onNavigate_(text);
+    // 失败时 MessageBox 关闭后焦点落回主窗口，EDIT 还亮着却收不到按键 ——
+    // 想让用户"直接改"，就得主动把焦点抢回编辑框（不 EndEdit，文本原样保留）。
+    if (ok) EndEdit(true);
+    else if (edit_ && editing_) SetFocus(edit_);
 }
 
 bool NavBar::DoComplete() {
@@ -96,7 +169,9 @@ bool NavBar::DoComplete() {
         // Tab 在用户最需要它的两处（换盘、敲共享名）变成死键。
         const nav::CompleteSplit cut = nav::SplitForComplete(text);
         if (!cut.completable) return false;
-        const std::wstring dir = cut.dir.empty() ? model_.path() : cut.dir;
+        // 相对目录部分（..\、.\）也要按当前目录展开，否则 ChildFolders 直接落空。
+        const std::wstring dir =
+            nav::ResolveRelative(model_.path(), cut.dir.empty() ? model_.path() : cut.dir);
         const std::wstring& prefix = cut.prefix;
 
         std::vector<std::pair<std::wstring, std::wstring>> kids;
@@ -246,20 +321,47 @@ void NavBar::ShowFoldMenu(POINT screen) {
 
     if (firstShown_ > 0) {
         const auto& parts = model_.parts();
-        for (int i = 0; i < firstShown_ && i < static_cast<int>(parts.size()); ++i)
+        for (int i = 0; i < firstShown_ && i < static_cast<int>(parts.size()); ++i) {
+            // Opus：幽灵段永不进溢出菜单 —— 它是历史痕迹，放进"被折叠的上级路径"
+            // 列表里会被当成可导航的真实层级。
+            if (parts[static_cast<size_t>(i)].ghost) continue;
             top.push_back({parts[static_cast<size_t>(i)].label, parts[static_cast<size_t>(i)].path,
                            IconFor(parts[static_cast<size_t>(i)].path),
                            0, -1, {}, true, false, false, ico::IconId::Folder});
+        }
     } else {
-        // 没折叠时这个钮给"此电脑"的顶层（驱动器/用户文件夹），与 mod 一致
-        top = folder_tree::Children(nav::kThisPc);
+        // 没折叠时，首个分隔符与其他面包屑分隔符同口径：弹出**与左侧导航树
+        // 同源的根集**（同一份 RootSpec::Defaults + PathOfItem 归一化）。
+        top = NavTreeRootNodes();
     }
     if (top.empty()) return;
 
     POINT at{moreRc_.left, fieldRc_.bottom};
     ClientToScreen(hwnd_, &at);
-    // 折叠菜单同样走内联树：点 chevron 就地展开，节点 icon 借自 ico::Cached
-    std::wstring picked = folder_tree::Show(hwnd_, *theme_, at, std::move(top), 0, L"nav.fold");
+    const wchar_t* const toggleKey = L"nav.fold";
+
+    // 与 ShowChildMenu 同一套时序：先判"弹层是否还开着"（键盘/命令重入），
+    // 再置展开态并**同步重绘** —— 模态弹层弹出前用户能看到首个分隔符变成 ⌄，
+    // 与点其余分隔符的观感一致；返回后立即复原。
+    auto repaint = [&]() {
+        if (hwnd_) {
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            UpdateWindow(hwnd_);
+        }
+    };
+    if (popup::IsOpen(toggleKey)) {
+        openFold_ = false;
+        repaint();
+        return;
+    }
+    openFold_ = true;
+    repaint();
+
+    // 弹层仍走内联树：点 chevron 就地展开，节点 icon 借自 ico::Cached
+    std::wstring picked = folder_tree::Show(hwnd_, *theme_, at, std::move(top), 0, toggleKey);
+
+    openFold_ = false;
+    repaint();
     if (!picked.empty() && onNavigate_) onNavigate_(picked);
 }
 

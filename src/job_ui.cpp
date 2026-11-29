@@ -89,7 +89,9 @@ bool Poll(ProgState* st) {
 // 自绘进度条 + 阶段文字。颜色一律取自 Theme（不写死像素、不写 RGB）。
 void DrawProgress(HDC dc, const RECT& client, ProgState* st) {
     const Theme& th = *st->theme;
-    ui::FillRectColor(dc, client, th.bar);
+    // 底色走统一判据：深色材质下是纯黑遮罩（透出真 DWM 材质），
+    // 浅色材质下是 CLR_INVALID（自绘材质位图）。这里若填实色就会把材质盖掉。
+    ui::FillRectColor(dc, client, BarBackgroundFill(th));
 
     std::wstring text = st->stage.empty() ? std::wstring(L"正在处理…") : st->stage;
     if (st->totalCount > 0) {
@@ -106,7 +108,7 @@ void DrawProgress(HDC dc, const RECT& client, ProgState* st) {
     // 进度条：底槽 + 按比例填充的色块。总量未知时不画填充（画一根满条是撒谎）。
     RECT br{client.left + th.S(16), client.top + th.S(46), client.right - th.S(16),
             client.top + th.S(46) + th.S(8)};
-    ui::FillRound(dc, br, th.barAlt, th.radiusBtn());
+    ui::FillRound(dc, br, th.editBg, th.radiusBtn());
     if (st->totalCount > 0 && st->doneCount > 0 &&
         st->totalCount <= static_cast<unsigned long long>(0x7FFFFFFF)) {
         const unsigned long long d = st->doneCount < st->totalCount ? st->doneCount
@@ -163,15 +165,19 @@ LRESULT CALLBACK ProgressProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!st || !st->theme) break;
         RECT rc;
         GetClientRect(h, &rc);
-        FillRect(reinterpret_cast<HDC>(w), &rc, st->theme->brBar);
+        ui::FillRectColor(reinterpret_cast<HDC>(w), rc,
+                              BarBackgroundFill(*st->theme));
         return 1;
     }
     case WM_CTLCOLORBTN: {
         if (!st || !st->theme) break;
+        // 按钮底必须与**所在表面**同色：本窗口整窗是 BarBackgroundFill（见上面的
+        // WM_ERASEBKGND），材质开启时那里是纯黑遮罩。直接返回 brBg(#191919) 会在
+        // 材质上凸出一块比栏底亮的方块 —— 与 EDIT 那条同源，所以走同一个实现。
         HDC dc = reinterpret_cast<HDC>(w);
         SetTextColor(dc, st->theme->text);
-        SetBkColor(dc, st->theme->bar);
-        return reinterpret_cast<LRESULT>(st->theme->brBar);
+        return reinterpret_cast<LRESULT>(
+            win::ApplyCtlBackground(dc, *st->theme, win::CtlBacking::kSurface));
     }
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -225,10 +231,11 @@ bool WaitWithWindow(HWND owner, const Theme& theme, const std::wstring& title,
                                    hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdCancel)),
                                    GetModuleHandleW(nullptr), nullptr);
     if (st.cancelBtn)
-        SendMessageW(st.cancelBtn, WM_SETFONT, reinterpret_cast<WPARAM>(theme.font), TRUE);
+        win::ThemeControlWithFont(st.cancelBtn, theme.font, theme.dark, L"Explorer");
 
     SetTimer(hwnd, kPollTimer, 100, nullptr);
     ApplyDarkTitleBar(hwnd, theme.dark);
+    ApplyBackdrop(hwnd, CurrentBackdropKind(), theme.dark);  // 深色全客户区延伸；低版本静默降级
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);

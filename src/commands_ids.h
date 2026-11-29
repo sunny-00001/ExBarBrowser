@@ -262,10 +262,38 @@ enum class CmdId : int {
     // 缺的只是"把它打开"这一步的入口。
     WinUndoHistory,    // 无参：打开撤销历史弹层（点行 = file.undo.to / file.redo）
     WinAiPeek,         // 无参：翻转 AI peek 面板（状态栏 AI chip 同义）
-    // ---- 键位方案预设（2026-11-27；只允许追加在末尾）----
-    // 把"某一派用户的习惯键位"做成可一键套用的数据。迁移成本几乎全在键位上 ——
-    // 从 TC / Opus / 资源管理器过来的人第一件事是找 F5 是不是刷新、Delete 是不是
-    // 删除，让他逐条改 112 条不现实，而"你自己改吧"等于说这软件不适合他。
-    HotkeyPresetList,  // 无参：列出可用方案（只读）
-    HotkeyPresetApply, // {preset}：套用一套方案（整批一次事务）
+    // 废弃，勿用（仅占位维持 id 顺序）：
+    // 键位方案预设（hotkey.preset.list / .apply）曾经存在过一版，已按用户要求整体移除
+    // —— 键位该怎么排由用户自己决定，不该由程序预设几套"风格"塞给他。
+    // 枚举项按 C1b 保留占位（删中间项会让后续 id 位移），命令表行与处理器已删除。
+    HotkeyPresetList,
+    HotkeyPresetApply,
+    // ---- 视图模式优先级策略（2026-11-27；只允许追加在末尾，见 C1b）----
+    ViewModeRemember,   // {preset?}：把当前目录（含子目录）的档位记入覆盖表
+    ViewModeForget,     // 无参：移除当前目录的覆盖规则
+    ViewModeApplyAll,   // 无参：把当前档位设为全局默认（已有覆盖仍生效）
+    // ---- 任意路径导航（2026-11-28：六处入口此前直调 NavigateActive）----
+    // fs.open 先用 tf::Exists 判存在，`::{GUID}` 命名空间项会被判"不存在"而拒绝 ——
+    // 人能从地址栏/导航树/书签进去的地方，机器没有等价入口。这条不做存在性判定，
+    // 直接走 NavigateActive 的失败分流（人弹框、机器 NoteFailure）。
+    NavGo,             // {path}：导航到任意 shell 路径（含 ::{GUID} 命名空间项）
+    // ---- 键位表编辑能力（2026-11-28：窗口能做、机器不能做的四类入口）----
+    // 快捷键管理器有撤销栈与批量事务，窗口侧直调 InputRouter 是合理的编辑器语义，
+    // 但这些**动作本身**没有机器入口。handler 复用同一个 InputRouter 落盘实现。
+    HotkeyResetOne,    // {command}：单项还原出厂键位（hotkey.reset 是全量）
+    SeqSet,            // {command, seq}：设置/改序列键（多键 + 超时）
+    SeqRemove,         // {command}：删除一条序列键
+    MouseRuleSet,      // {target,button,trigger,mods,command}：新增或替换鼠标规则
+    MouseRuleRemove,   // {target,button,trigger,mods}：删除一条鼠标规则
+    // ---- 书签「打开全部」（2026-11-28 B1：整组意图此前无机器入口）----
+    // 菜单里的「打开全部（N 项）」逐项走 fs.open.tab，内部已有审计；
+    // 但"整组打开"这个意图没有命令名，AI 只能 bmk.list + 循环。补一条复用同一函数。
+    BmkOpenAll,        // {id,background?}：把分类下全部可打开书签各开一个标签
+    // ---- 标签组（2026-11-28：聚焦方案，复用 color 作组标识，不引入第二套持久化）----
+    // 组 = 同色标签集合（color 1..7；color 0 = 未分组）。"设组"沿用已有的 tab.color，
+    // 这里只补"按组操作"的三个动作 —— 否则颜色只是装饰，组没有可用性。
+    // 三个动作都接受可选 index（右键可落在非活动标签上，口径同 tab.color）。
+    TabGroupNext,      // {index?}：切到同组下一个标签（未分组/组内只有一个时失败）
+    TabGroupPrev,      // {index?}：切到同组上一个标签
+    TabGroupClose,     // {index?}：关闭同组其他标签（保留目标；锁定/固定跳过）
 };

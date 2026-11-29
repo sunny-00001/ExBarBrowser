@@ -222,6 +222,67 @@ int main() {
         }
     }
 
+    // ---- 视图策略一次性迁移：旧出厂 3/-1 -> 5/6 ----
+    // 已有用户的 settings.json 写死了旧默认值；GetInt 的默认值参数在字段**已存在**
+    // 时不生效，若不显式迁移，本轮视图修复对已有用户完全无效（独立审查 A 项）。
+    {
+        const std::wstring migDir = tf::Join(
+            std::wstring(tmp), L"exbar-viewmigrate-test_" + std::to_wstring(GetCurrentProcessId()));
+        tf::EnsureDir(migDir);
+        tf::EnsureDir(tf::Join(migDir, L"data"));
+        const std::wstring path = tf::Join(tf::Join(migDir, L"data"), L"settings.json");
+        const std::wstring oldCfg =
+            L"{\"viewMode\":3,\"viewSysFolderMode\":-1,"
+            L"\"viewReapplyOnNav\":true,\"viewModeRules\":[]}";
+        Expect(tf::WriteText(path, oldCfg), L"viewMode", "迁移：旧配置写入成功");
+
+        cfg.SetProfileDir(migDir);
+        cfg.Load();
+        Expect(cfg.s().viewMode == 5, L"viewMode", "迁移：旧默认小图标升级为详细信息");
+        Expect(cfg.s().viewPrefs.systemFolderMode == 6, L"viewSysFolderMode",
+               "迁移：旧默认跟随全局升级为此电脑平铺");
+        Expect(cfg.s().viewPrefs.migrated, L"viewPrefsMigrated", "迁移：标记已落内存");
+
+        // 迁移必须落盘：否则下次启动会再迁一次，且用户改回的旧值会被反复覆盖。
+        std::wstring onDisk;
+        tf::ReadText(path, &onDisk);
+        Expect(onDisk.find(L"\"viewPrefsMigrated\": true") != std::wstring::npos ||
+                   onDisk.find(L"\"viewPrefsMigrated\":true") != std::wstring::npos,
+               L"viewPrefsMigrated", "迁移：标记已写入磁盘");
+
+        // 再读一次（弹跳模拟重启）：标记已置位，不得重复迁移。
+        cfg.SetProfileDir(migDir + L"-bounce");
+        cfg.SetProfileDir(migDir);
+        cfg.Load();
+        Expect(cfg.s().viewMode == 5 && cfg.s().viewPrefs.systemFolderMode == 6,
+               L"viewMode", "迁移：重启后不反复迁移");
+
+        // 只迁系统档的情形：viewMode 已是新默认(5)、系统档仍是旧值(-1)。
+        // 旧版从没把 -1 当"我主动要跟随全局"，故系统档必须补成 6（此电脑平铺），
+        // 而 viewMode=5 不是旧出厂值，不能被改成别的。
+        const std::wstring sysOnly =
+            L"{\"viewMode\":5,\"viewSysFolderMode\":-1,"
+            L"\"viewReapplyOnNav\":true,\"viewModeRules\":[]}";
+        Expect(tf::WriteText(path, sysOnly), L"viewSysFolderMode", "迁移：只缺系统档的配置写入成功");
+        cfg.SetProfileDir(migDir + L"-sys");
+        cfg.SetProfileDir(migDir);
+        cfg.Load();
+        Expect(cfg.s().viewMode == 5 && cfg.s().viewPrefs.systemFolderMode == 6,
+               L"viewSysFolderMode", "迁移：只补系统档，不动用户已有的 viewMode");
+
+        // 用户主动改回旧组合：migrated=true，必须尊重用户选择。
+        const std::wstring userCfg =
+            L"{\"viewMode\":3,\"viewSysFolderMode\":-1,"
+            L"\"viewReapplyOnNav\":true,\"viewModeRules\":[],"
+            L"\"viewPrefsMigrated\":true}";
+        Expect(tf::WriteText(path, userCfg), L"viewPrefsMigrated", "迁移：用户选择写入成功");
+        cfg.SetProfileDir(migDir + L"-bounce2");
+        cfg.SetProfileDir(migDir);
+        cfg.Load();
+        Expect(cfg.s().viewMode == 3 && cfg.s().viewPrefs.systemFolderMode == -1,
+               L"viewMode", "迁移：不覆盖用户主动改回的旧值");
+    }
+
     // 恢复默认目录，避免同进程里的后续测试受影响（与 profile_isolation_test 同口径）。
     cfg.SetProfileDir(tf::ExeDir());
     cfg.Load();

@@ -10,6 +10,8 @@ struct PopupState {
     const Theme* theme = nullptr;
     HWND self = nullptr;
     HWND list = nullptr;
+    // 弹层的拥有者（锚点控件所在的主窗口）。前台看门狗用它判“用户还在本程序里”。
+    HWND owner = nullptr;
     int hot = -1;
     bool done = false;
     bool wasActive = false;
@@ -20,8 +22,8 @@ struct PopupState {
     int sepPx = 2;   // 分隔线只占 2px：它只是分组提示，不该和普通条目一样高
     int iconS = 16;
     bool above = false;  // true = 向上展开（底边锚定），树展开时不能盖住锚点控件
-    // 有勾选行时弹层左侧多一列"勾选列"（Win32 / Fluent / ARIA 的做法）。
-    // 整列要么都在要么都不在：只有一行可勾选也照样留整列，否则勾号会忽左忽右。
+    // 左侧单槽（方案 C）：勾与图标共槽，不再单开"勾选列"。
+    // checkCol 为历史兼容保留，绘制层已忽略（见 popup_list_draw.h）。
     bool checkCol = false;
 
     // 树模式（面包屑文件夹下拉）：对应 Exbar.cpp 的 PopupListState treeMode 分支
@@ -55,6 +57,10 @@ struct PopupState {
 
     // ---- 行内拖拽重排（可选通道，见 popup_list.h 的 PopupReorder）----
     PopupReorder reorder;
+    // 就地展开/收起（可选通道，见 popup_list.h 的 PopupExpand）。
+    // 给了 onToggle 时行内容归弹层持有（与 reorder.rebuildRows 同一理由：
+    // 展开后要就地换掉整表行，弹层不能再指向调用方的只读数组）。
+    PopupExpand expand;
     // 弹层自持的行内容。宿主给了 rebuildRows 时由弹层持有（重排后要就地刷新）；
     // 否则 rows 指向调用方的只读数组，弹层不复制也不改。
     std::vector<PopupRow> rowsOwned;
@@ -82,7 +88,17 @@ int RowHeight(const PopupState* st, int idx);
 int TotalHeight(const PopupState* st, int n);
 void RefreshHot(PopupState* st, HWND hList);
 void ResizeToFit(PopupState* st);
+// 前台看门狗计时器 id（弹层不抢前台，收不到 WA_INACTIVE，见 popup_list.cpp 的 RunModal）。
+inline constexpr UINT_PTR kFgWatchTimer = 1;
+
+// 弹层窗口（父 + 子 LISTBOX）的真正圆角裁剪：popup_list.cpp 唯一实现。
+// 建窗后与树弹层改尺寸后都要重套；主题圆角开关关闭时清空 region 回到直角。
+void ApplyPopupRegion(PopupState* st);
 void ToggleExpand(PopupState* st, int vi);
+// 平铺模式的就地展开/收起（popup_list_tree.cpp 唯一实现，与 ToggleExpand 同一族：
+// 都是"改展开态 → 重填 ListBox → 重算尺寸"，只是数据源不同）。
+void ToggleFlatExpand(PopupState* st, int row);
+void RebuildFlatRows(PopupState* st);
 
 // 行内拖拽：落点提交（popup_list_drag.cpp 唯一实现）。
 // 提交后按 rebuildRows 就地刷新行内容（宿主重建 → 弹层重画）。

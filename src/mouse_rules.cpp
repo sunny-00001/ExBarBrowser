@@ -87,7 +87,6 @@ MouseRules& MouseRules::Get() {
 }
 
 void MouseRules::LoadDefaults() {
-    rules_.clear();
     // 与 Exbar.cpp 一致：双击文件列表空白 -> 上一级目录。
     // 用户配置中的同组合规则放在后面，Find 从后往前找，用户规则优先。
     MouseRule up;
@@ -260,4 +259,126 @@ const MouseRule* MouseRules::Find(int target, int button, int trigger, int mods)
             return &*it;
     }
     return nullptr;
+}
+
+// ---------------------------------------------------------------- 写回契约（管理视图）
+//
+// GestureId 是规则在运行期与文件之间的稳定身份：四元组编码成一段字符串。
+// 【为什么不用数组下标】rules_ 会被增删重排，下标一次改动就全变；而行的选中态
+// 是跨重排保存的（hotkey_manager 的 selSetting_ 同理），必须有个不随位置变的 id。
+// 格式 mouse:<target>+<button>+<trigger>+<mods>，与 Gesture 的 token 同精神。
+std::wstring MouseRules::GestureId(int target, int button, int trigger, int mods) {
+    return std::wstring(L"mouse:") + MouseTargetName(target) + L"+" + MouseButtonName(button) +
+           L"+" + MouseTriggerName(trigger) + L"+" + std::to_wstring(mods);
+}
+
+std::wstring MouseRules::GestureId(const MouseRule& r) {
+    return GestureId(r.target, r.button, r.trigger, r.mods);
+}
+
+const MouseRule* MouseRules::FindById(const std::wstring& id) const {
+    for (const auto& r : rules_)
+        if (GestureId(r) == id) return &r;
+    return nullptr;
+}
+
+namespace {
+
+bool SameGesture(const MouseRule& a, int target, int button, int trigger, int mods) {
+    return a.target == target && a.button == button && a.trigger == trigger && a.mods == mods;
+}
+
+json::Value RuleToJson(const MouseRule& r) {
+    json::Value o = json::Value::MakeObject();
+    o.Set(L"target", json::Value::MakeStr(MouseTargetName(r.target)));
+    o.Set(L"button", json::Value::MakeStr(MouseButtonName(r.button)));
+    o.Set(L"trigger", json::Value::MakeStr(MouseTriggerName(r.trigger)));
+    o.Set(L"mods", json::Value::MakeInt(r.mods));
+    o.Set(L"action", json::Value::MakeStr(r.action));
+    o.Set(L"command", json::Value::MakeStr(r.command));
+    if (!r.hotkey.empty()) o.Set(L"hotkey", json::Value::MakeStr(r.hotkey));
+    return o;
+}
+
+}  // namespace
+
+bool MouseRules::AddOrReplace(const MouseRule& r) {
+    if (r.target < 0 || r.target >= MT_COUNT || r.button < 0 || r.button >= MBTN_COUNT ||
+        r.trigger < 0 || r.trigger >= TR_COUNT)
+        return false;
+    if (r.action == L"command" && r.command.empty()) return false;
+    for (auto& old : rules_) {
+        if (SameGesture(old, r.target, r.button, r.trigger, r.mods)) {
+            old = r;
+            return true;
+        }
+    }
+    rules_.push_back(r);   // 追加到末尾：Find 从后往前找，用户新规则优先
+    return true;
+}
+
+bool MouseRules::UpdateGesture(int oldTarget, int oldButton, int oldTrigger, int oldMods,
+                               const MouseRule& r) {
+    // 若新旧四元组相同，直接替换即可；否则必须"删旧 + 增新"两步都要成。
+    // 先校验新规则合法（AddOrReplace 会再做一遍，这里提前挡住"删了旧的却没加成新的"）。
+    if (r.target < 0 || r.target >= MT_COUNT || r.button < 0 || r.button >= MBTN_COUNT ||
+        r.trigger < 0 || r.trigger >= TR_COUNT)
+        return false;
+    if (r.action == L"command" && r.command.empty()) return false;
+    // 目标四元组若已被**另一条**占用，拒绝：否则会静默吃掉用户原有规则。
+    // 例外：占用的正是自己（删旧后会腾出位置），允许。
+    for (const auto& x : rules_) {
+        if (SameGesture(x, r.target, r.button, r.trigger, r.mods) &&
+            !(x.target == oldTarget && x.button == oldButton && x.trigger == oldTrigger &&
+              x.mods == oldMods))
+            return false;
+    }
+    bool erased = false;
+    for (auto it = rules_.begin(); it != rules_.end(); ++it) {
+        if (SameGesture(*it, oldTarget, oldButton, oldTrigger, oldMods)) {
+            rules_.erase(it);
+            erased = true;
+            break;
+        }
+    }
+    if (!erased) return false;
+    rules_.push_back(r);   // 追加到末尾保持优先级
+    return true;
+}
+
+bool MouseRules::Remove(int target, int button, int trigger, int mods) {
+    for (auto it = rules_.begin(); it != rules_.end(); ++it) {
+        if (SameGesture(*it, target, button, trigger, mods)) {
+            rules_.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MouseRules::Save(const std::wstring& path) const {
+    // 以原文件为基底：保住 version / note / 用户手写顺序与未知顶层字段。
+    // 读不到就整份重建（首次写 / 文件坏了）—— 此时 rules_ 是内存里的当前表。
+    json::Value root;
+    std::wstring text;
+    if (tf::ReadText(path, &text)) {
+        std::wstring err;
+        if (!json::Parse(text, root, &err) || !root.IsObject()) root = json::Value::MakeObject();
+    } else {
+        root = json::Value::MakeObject();
+    }
+
+    json::Value arr = json::Value::MakeArray();
+    arr.arr.reserve(rules_.size());
+    for (const auto& r : rules_) arr.arr.push_back(RuleToJson(r));
+    root.Set(L"rules", std::move(arr));
+
+    // 整份重建时补 version/note（与 data/mouse.json 现有格式对齐）。
+    if (!root.Find(L"version")) root.Set(L"version", json::Value::MakeInt(1));
+    if (!root.Find(L"note")) {
+        root.Set(L"note", json::Value::MakeStr(
+            L"鼠标规则 = 目标区 × 按钮 × 触发方式 × 修饰键 -> 动作。由快捷键管理器生成，可直接改；"
+            L"删掉某条规则即禁用该行为。"));
+    }
+    return tf::WriteText(path, json::Stringify(root, 2));
 }

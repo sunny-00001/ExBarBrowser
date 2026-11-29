@@ -4,17 +4,25 @@
 // DrawRichBreadcrumb 同源；这里只保留"布局矩形 → 调用原语"的胶水。
 #include "nav_bar.h"
 
+#include <algorithm>
+#include <string>
+
 #include "ui_draw.h"
 #include "nav_metrics.h"
 
 namespace {
 
 // = DrawCrumbSep：面包屑分隔符用 Fluent 字形（不是 1px 折线，折线在深色下发锯齿）
-void DrawSep(HDC dc, const RECT& zone, const Theme& th, COLORREF color, wchar_t glyph) {
-    // 走尺寸令牌，不按"区高比例"反推：这里原来是 MulDiv(12, 区高, 24)，
-    // 于是同一套 chevron 在面包屑里随栏高漂移、在标签栏/弹层里固定 —— 三套观感。
-    ui::DrawGlyph(dc, glyph, zone, th.iconChevron(), color, DT_CENTER | DT_VCENTER);
-}
+// 面包屑收起态的「更多」箭头曾经自己拼字形（DrawSep 收一个裸 wchar_t），
+// 是"绕过 IconId 层"的最后一处。现在直接走 ui::DrawChevron —— 全工程 chevron
+// 只剩这一个绘制入口，字形表里左右码位再写反也不会三处一起错。
+//
+// 尺寸走令牌不按"区高比例"反推：这里原来是 MulDiv(12, 区高, 24)，
+// 于是同一套 chevron 在面包屑里随栏高漂移、在标签栏/弹层里固定 —— 三套观感。
+
+// 选中高亮不在这里画：单行 EDIT 的原生高亮高度 = 字体行高，Windows 无 API
+// 可把它拉到 24px；手工画圆角蓝块要用 GDI 去猜 GDI 内部的选区矩形，
+// 一有焦点/部分选中/缩放就错位（实测一整个下午对不齐）。全部交还原生 EDIT。
 
 }  // namespace
 
@@ -64,17 +72,25 @@ void NavBar::DrawBreadcrumb(HDC dc, const RECT& rc) {
     }
     cx += theme_->S(kLead96);
 
-    // 常驻折叠钮（「‹」）：hot 时整格高亮，箭头提亮
+    // 首个分隔符（常驻折叠钮）：平时「‹」；点开下拉后与其余面包屑分隔符同一口径 ——
+    // 切到向下箭头 ⌄ + 按下底，收起后复原。以前这里恒画「‹」，于是用户点了它
+    // 只看到列表出来、箭头本身毫无变化，看起来像"这个三角是坏的"。
     moreRc_ = {cx, rc.top, cx + theme_->S(kSep96), rc.bottom};
     {
-        bool hot = hotMore_;
+        const bool open = openFold_;
+        const bool hot = hotMore_ || open;
         RECT zone{cx + theme_->S(3), rc.top, cx + theme_->S(kSep96) - theme_->S(3), rc.bottom};
         if (hot) {
             RECT hr{zone.left - theme_->S(3), rc.top, zone.right + theme_->S(3), rc.bottom};
-            ui::FillRectColor(dc, hr, theme_->hover);
+            ui::FillRound(dc, hr, open ? theme_->pressed : theme_->hover, theme_->radiusBtn());
         }
-        DrawSep(dc, zone, *theme_, hot ? theme_->text : theme_->chevron,
-                ico::Glyph(ico::IconId::ChevronLeft));
+        if (open) {
+            ui::DrawChevron(dc, (zone.left + zone.right) / 2, (zone.top + zone.bottom) / 2,
+                            theme_->iconChevron(), hot ? theme_->text : theme_->chevron, 1);
+        } else {
+            ui::DrawChevron(dc, (zone.left + zone.right) / 2, (zone.top + zone.bottom) / 2,
+                            theme_->iconChevron(), hot ? theme_->text : theme_->chevron, 0);
+        }
     }
     cx += theme_->S(kSep96);
 
@@ -87,9 +103,12 @@ void NavBar::DrawBreadcrumb(HDC dc, const RECT& rc) {
         if (hotSeg_ == pi) {
             RECT hr{segRects_[k].left - theme_->S(4), rc.top, segRects_[k].right + theme_->S(4),
                     rc.bottom};
-            ui::FillRectColor(dc, hr, theme_->hover);
+            ui::FillRound(dc, hr, theme_->hover, theme_->radiusBtn());
         }
-        ui::DrawTextRow(dc, theme_->font, part.label, segRects_[k],
+        // Opus 的幽灵面包屑默认斜体 + 变淡：斜体把它和"当前路径"一眼分开，
+        // 淡色则说明它是历史痕迹（点它才回到那条分支）。
+        HFONT f = (part.ghost && theme_->fontItalic) ? theme_->fontItalic : theme_->font;
+        ui::DrawTextRow(dc, f, part.label, segRects_[k],
                         part.ghost ? theme_->disabled : theme_->text,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -102,7 +121,7 @@ void NavBar::DrawBreadcrumb(HDC dc, const RECT& rc) {
         if (chevHot) {
             RECT hr{zone.left - theme_->S(3), rc.top, zone.right + theme_->S(3), rc.bottom};
             // 与 mod 一致：展开态按 pressed 底色，悬停才是 hover
-            ui::FillRectColor(dc, hr, chevOpen ? theme_->pressed : theme_->hover);
+            ui::FillRound(dc, hr, chevOpen ? theme_->pressed : theme_->hover, theme_->radiusBtn());
         }
         // 用 chev 前缀：cx/cy 在外层已经用于"沿栏推进的 x 坐标"，
         // 同名会让读者以为这是同一个量。
@@ -117,12 +136,19 @@ void NavBar::DrawBreadcrumb(HDC dc, const RECT& rc) {
 void NavBar::DrawSearchBox(HDC dc) {
     if (!searchShown_) return;
 
-    // 整框先铺输入框底色：中间的输入条是 EDIT 子窗口，它自己也是这个底色，
-    // 两边同色才看不出接缝（exbar 靠 WS_CLIPCHILDREN 达到同样效果）。
-    ui::FillRectColor(dc, searchRc_, theme_->editBg);
+    // 底色跟着焦点走，与地址框同一口径（Paint 里只有 `if (editing_)` 才铺 editBg）：
+    //   聚焦 = editBg —— "我正在输入"的信号，与地址框编辑态同色；
+    //   失焦 = 不铺，透出栏底（BarBackgroundFill）—— 与"其他背景"同色。
+    // 以前是常驻铺 editBg，于是搜索框永远比栏底亮一档，看着像一直处于激活态，
+    // 和旁边失焦的地址框并排时尤其明显（用户报的就是这一处）。
+    // 走圆角填充：方角底色会在圆角边框的四个弧外侧留下一块方形色块。
+    // 只铺输入底色；选中高亮由 EDIT 原生绘制（高度=字体行高，Windows 无 API 改）。
+    // EDIT 子窗口的底色必须用**同一个条件**（nav_bar_input.cpp 的 WM_CTLCOLOREDIT），
+    // 否则中间输入条与外框之间会露出接缝。
+    if (searchFocused_) ui::FillRound(dc, searchFrameRc_, theme_->editBg, theme_->radiusField());
     // 悬停：整格高亮（与地址框内的下拉箭头同一套反馈）。
-    if (hotSearchMenu_) ui::FillRectColor(dc, searchMenuRc_, theme_->hover);
-    if (hotSearchHist_) ui::FillRectColor(dc, searchHistRc_, theme_->hover);
+    if (hotSearchMenu_) ui::FillRound(dc, searchMenuRc_, theme_->hover, theme_->radiusBtn());
+    if (hotSearchHist_) ui::FillRound(dc, searchHistRc_, theme_->hover, theme_->radiusBtn());
 
     // 放大镜：iconSmall 档（16px，对齐 mod 的 SIID_FIND stock 图标尺寸）。
     // 角上叠一个小箭头（Directory Opus 风格）—— 让用户看出这一带能点开菜单，
@@ -146,7 +172,7 @@ void NavBar::DrawSearchBox(HDC dc) {
 }
 
 void NavBar::Paint(HWND h) {
-    ui::PaintBuffered(h, theme_->bar, [&](HDC mem, const RECT& rc) {
+    ui::PaintBuffered(h, BarBackgroundFill(*theme_), [&](HDC mem, const RECT& rc) {
         for (const auto& b : buttons_) DrawButton(mem, b, hoverBtn_ == b.id, downBtn_ == b.id);
 
         if (!buttons_.empty()) {
@@ -155,22 +181,29 @@ void NavBar::Paint(HWND h) {
             ui::DrawSeparator(mem, vr, true, theme_->line);
         }
 
-        if (editing_) {
-            ui::FillRectColor(mem, dropRc_, theme_->editBg);
-        } else {
-            DrawBreadcrumb(mem, fieldRc_);
+        // 26px 外框（描边）+ 24px 内腔。选中高亮不在这里画 —— 单行 EDIT 的
+        // 原生高亮高度 = 字体行高，Windows 无 API 拉高；手工圆角蓝块永远对不齐。
+        // 地址框不做整框 hover 底：段 / 分隔符 / 折叠钮 / ⌄ 各自按命中高亮，
+        // 空白区保持栏底色 —— 与 Opus 面包屑"悬浮到哪段亮哪段"同口径。
+        const int radius = theme_->radiusField();
+        if (editing_)
+            ui::FillRound(mem, fieldFrameRc_, theme_->editBg, radius);
+
+        if (!editing_) {
+            DrawBreadcrumb(mem, fieldFrameRc_);
+
+            // 字段内下拉箭头：hover 高亮整格，箭头本身用向下字形
+            if (hotDrop_) ui::FillRound(mem, dropRc_, theme_->hover, theme_->radiusBtn());
+            ui::DrawChevron(mem, (dropRc_.left + dropRc_.right) / 2,
+                            (dropRc_.top + dropRc_.bottom) / 2, theme_->iconChevron(), theme_->text,
+                            1);
         }
 
-        // 字段内下拉箭头：hover 高亮整格，箭头本身用向下字形
-        if (hotDrop_) ui::FillRectColor(mem, dropRc_, theme_->hover);
-        ui::DrawChevron(mem, (dropRc_.left + dropRc_.right) / 2,
-                        (dropRc_.top + dropRc_.bottom) / 2, theme_->iconChevron(), theme_->text, 1);
-
-        // 边框最后描（否则被框内填充盖掉）
-        ui::FrameRectColor(mem, fieldRc_, theme_->editBorder);
+        // 边框最后描（否则被框内填充盖掉）。圆角 4px：与 Windows 的输入框同档。
+        ui::FrameRoundColor(mem, fieldFrameRc_, radius, theme_->editBorder);
         // 搜索框由本栏画（EDIT 自己只有内容区，没有边框）。
-        // 与地址框同色同粗：两个输入框并排时边框不一致会显得像坏了一个。
+        // 与地址框同色同粗同圆角：两个输入框并排时边框不一致会显得像坏了一个。
         DrawSearchBox(mem);
-        if (searchShown_) ui::FrameRectColor(mem, searchRc_, theme_->editBorder);
+        if (searchShown_) ui::FrameRoundColor(mem, searchFrameRc_, radius, theme_->editBorder);
     });
 }

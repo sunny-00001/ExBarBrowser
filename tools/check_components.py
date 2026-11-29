@@ -300,6 +300,23 @@ FORBID = [
          allow={"ui_draw.cpp"},
          why="箭头一律 ui::DrawChevron（字形）；本仓已无折线图标例外"),
 
+    # 与上一条互补：上一条抓"折线自绘"，这一条抓"挑字形绕过方向语义层"。
+    # 背景（2026-11-29）：icon_glyph.cpp 里 ChevronLeft/Right 的码位写反过，
+    # 因为面包屑与 DrawChevron(0) 都按错的映射写，两个错误互相抵消看着是对的；
+    # 新写的行内折叠按钮按"名字语义"取 ChevronRight，画出来却是「‹」。
+    # 判据 = 直接把 ico::IconId::Chevron* 交给 DrawGlyph。
+    dict(name="折叠箭头绕过方向语义层",
+         pat=r"DrawGlyph\s*\([^;]*ico::IconId::Chevron(?:Up|Down|Left|Right)",
+         # custom_file_list_headerpaint.cpp：排序箭头**绘制**从 header.cpp 拆出
+         # （守单文件 ≤500 行，2026-11-29）。它是同一个列头的另一半，例外理由完全
+         # 相同 —— 不加进来只会逼人把绘制塞回那个已经顶格的文件。
+         allow={"ui_draw.cpp", "custom_file_list_header.cpp",
+                "custom_file_list_headerpaint.cpp", "shell_header.cpp"},
+         why="折叠/展开箭头一律 ui::DrawChevron（dir：<0 上 / 0 右 / >0 下），"
+             "方向的『语义→字形』只在那一个函数里定义。"
+             "两个列头文件是仅有的例外 —— 排序指示器要 DT_TOP/DT_BOTTOM "
+             "贴顶贴底（升序顶、降序底），DrawChevron 固定居中做不到"),
+
     # 图标尺寸必须是令牌，不能是"某个栏自己想画多大"。
     # 背景：字形表（icon_glyph）管码位、DrawGlyph 管画法，唯独"画多大"没有归属，
     # 于是 S(9)/S(11)/S(12)/S(14)/S(16) 散在 6 个文件里，同一行三个图标来自三个数字。
@@ -402,12 +419,19 @@ INPUT_GUARD = [
              r"WM_MOUSEWHEEL|WM_MOUSEHWHEEL|WM_KEYDOWN|WM_KEYUP|WM_CHAR|WM_SYSKEYDOWN|"
              r"WM_SYSKEYUP|WM_SYSCHAR|WM_XBUTTONDOWN|WM_XBUTTONUP|"
              r"0x010[0-9A-Fa-f]|0x020[0-9A-Ea-e])\b",
-         allow={"src/app.cpp"},  # 见下方 R21 例外说明：钩子把真人按键还给焦点窗口，不是脚本合成输入
+         allow={"src/app.cpp", "src/input_router_overlay.cpp"},
+         # 见下方 R21 例外说明：这两处都是"把真人敲的键还给焦点窗口"，不是脚本合成输入。
+         #   app.cpp                   —— 低层钩子把真人按键还给焦点窗口（保住 shell type-ahead）
+         #   input_router_overlay.cpp  —— 序列键失配后，把用户敲的那串字母回放给文件视图做键入定位
+         # 判据是"触发源是人还是脚本"：两处的字符都来自用户按下的物理键，脚本无法进入这条路径
+         # （脚本走命令总线，压根不产生 kb_hook 的按键事件）。回放只投 WM_CHAR（字符语义），
+         # 不投 WM_KEYDOWN，因此不会二次进入输入路由，也不会触发 ShowPopupList / 抢前台。
          why="不得向窗口投合成鼠标/键盘消息：它会真的走一遍'用户点了它'的路径，"
              "而点击分支在本程序里必然走到 ShowPopupList → SetForegroundWindow，等于抢前台。"
              "要验证点击流程 → 人工点、脚本只观察窗口数量；要验证命中判定 → 抽纯函数跑单测。"
              "src/app.cpp 的唯一命中是低层钩子把真人按键还给焦点窗口（保住 shell type-ahead），"
-             "触发源是人不是脚本，与 AGENTS.md §1.1 对 SetForegroundWindow 的豁免同源"),
+             "src/input_router_overlay.cpp 的唯一命中是序列键失配后回放用户自己敲的字母做键入定位，"
+             "触发源都是人不是脚本，与 AGENTS.md §1.1 对 SetForegroundWindow 的豁免同源"),
 
     # 第三方自动化库：一旦引入，一行就绕过上面所有判据（它们内部就是 SendInput）。
     #

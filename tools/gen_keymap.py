@@ -12,12 +12,17 @@
 
 用法：
     python tools/gen_keymap.py            # 由 json 重新生成 src/keymap.gen.h
-    python tools/gen_keymap.py --check    # 只校验：生成物是否与 json 一致（CI 用）
+    python tools/gen_keymap.py --check    # 只校验：生成物是否与**已提交**的 json 一致（CI 用）
 退出码：0 = 一致/已写入；1 = --check 且过期；2 = 输入错误。
+
+【--check 为什么比 HEAD 不比工作区】`data/keymap.json` 现在是运行期配置（改键直接
+写它），同时又是本脚本的生成源。开发时在程序里改一个键，工作区那份就与出厂默认不同
+—— 那是正常状态，不该判红。详见 load_committed()。
 """
 import io
 import json
 import os
+import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -77,6 +82,32 @@ def load():
     return data
 
 
+def load_committed():
+    """--check 专用：读**已提交**的那份 data/keymap.json（HEAD 版本）。
+
+    为什么不拿工作区那份比：`data/keymap.json` 现在是**运行期配置** —— 管理器改键、
+    `hotkey.set` / `hotkey.clear` / `hotkey.reset` 都直接改写它；而它同时又是"出厂
+    默认表"的生成源。于是开发时在跑着的程序里改一个键，工作区那份就变了，拿它跟
+    `keymap.gen.h` 比必然红 —— 可那正是**该有的状态**（出厂默认本来就不该等于你
+    自己的改动）。出厂默认 = 仓库里那一份，所以校验要比 HEAD。
+
+    故意改默认键的流程不变：改工作区 → 跑 `python tools/gen_keymap.py` → 两份一起
+    提交；提交后 HEAD 与 gen 又一致，`--check` 转绿。反过来说，只提交了
+    data/keymap.json 却忘了重生成 gen，`--check` 照样红 —— 判据没变弱。
+
+    拿不到 HEAD（导出源码包、无 git、浅克隆）时返回 None，调用方退回工作区那份。
+    """
+    try:
+        out = subprocess.run(["git", "-C", ROOT, "show", "HEAD:data/keymap.json"],
+                             capture_output=True, check=True)
+        data = json.loads(out.stdout.decode("utf-8-sig"))
+    except Exception:                                   # noqa: BLE001 —— 拿不到就退回工作区
+        return None
+    if not isinstance(data.get("hotkeys"), list) or not isinstance(data.get("sequences"), list):
+        return None
+    return data
+
+
 def main():
     check = "--check" in sys.argv[1:]
     try:
@@ -87,7 +118,14 @@ def main():
         print("读取 data/keymap.json 失败:", e)
         return 2
 
-    text = render(data)
+    # --check 拿 HEAD 那份当"出厂默认"（见 load_committed 的说明）；生成用工作区那份。
+    basis, basis_name = data, "data/keymap.json"
+    if check:
+        committed = load_committed()
+        if committed is not None:
+            basis, basis_name = committed, "HEAD:data/keymap.json"
+
+    text = render(basis)
     old = None
     if os.path.exists(OUT):
         with io.open(OUT, "r", encoding="utf-8") as f:
@@ -96,10 +134,10 @@ def main():
     same = (old == text)
     if check:
         if same:
-            print(f"OK keymap.gen.h 与 data/keymap.json 一致"
-                  f"（{len(data['hotkeys'])} 热键 / {len(data['sequences'])} 序列）")
+            print(f"OK keymap.gen.h 与 {basis_name} 一致"
+                  f"（{len(basis['hotkeys'])} 热键 / {len(basis['sequences'])} 序列）")
             return 0
-        print("FAIL src/keymap.gen.h 已过期：改过 data/keymap.json 但没重新生成。")
+        print(f"FAIL src/keymap.gen.h 已过期：{basis_name} 里的出厂键改过但没重新生成。")
         print("     修：python tools/gen_keymap.py")
         return 1
 

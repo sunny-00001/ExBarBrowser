@@ -25,7 +25,8 @@ const wchar_t* kCrumbSep = L"›";
 
 void SettingsDialog::Paint(HWND hwnd) {
     if (!theme_) return;
-    ui::PaintBuffered(hwnd, theme_->bg, [this](HDC dc, const RECT& rc) {
+    ui::PaintBuffered(hwnd, SurfaceBackgroundFill(*theme_, theme_->bg),
+                      [this](HDC dc, const RECT& rc) {
         (void)rc;
         PaintLeft(dc, colA_);
         PaintMiddle(dc, colB_);
@@ -37,12 +38,12 @@ void SettingsDialog::Paint(HWND hwnd) {
 // ---------------------------------------------------------------- 左栏
 
 void SettingsDialog::PaintLeft(HDC dc, const RECT& rc) {
-    ui::FillRectColor(dc, rc, theme_->bg);
+    ui::FillRectColor(dc, rc, SurfaceBackgroundFill(*theme_, theme_->bg));
 
     // 搜索框：圆角底板 + 边框 + 放大镜（真正的输入框是子控件，画在底板之上）。
     const int radius = theme_->radiusBtn();
-    ui::FillRound(dc, searchBox_, theme_->barAlt, radius);
-    ui::FrameRectColor(dc, searchBox_, theme_->editBorder);
+    ui::FillRound(dc, searchBox_, theme_->editBg, radius);
+    ui::FrameRoundColor(dc, searchBox_, radius, theme_->editBorder);
     const int iconPx = theme_->iconSmall();
     RECT ir{searchBox_.left + theme_->S(6), searchBox_.top + (searchBox_.bottom - searchBox_.top - iconPx) / 2,
             searchBox_.left + theme_->S(6) + iconPx,
@@ -133,7 +134,7 @@ void SettingsDialog::PaintLeft(HDC dc, const RECT& rc) {
 // ---------------------------------------------------------------- 中栏
 
 void SettingsDialog::PaintMiddle(HDC dc, const RECT& rc) {
-    ui::FillRectColor(dc, rc, theme_->bg);
+    ui::FillRectColor(dc, rc, SurfaceBackgroundFill(*theme_, theme_->bg));
 
     // 头部：面包屑 + 密度 + 帮助。
     const bool searching = !query_.empty();
@@ -172,7 +173,7 @@ void SettingsDialog::PaintMiddle(HDC dc, const RECT& rc) {
     }
 
     // 密度按钮：一个小框，写着当前行高。
-    ui::FrameRectColor(dc, rcDensity_, theme_->editBorder);
+    ui::FrameRoundColor(dc, rcDensity_, theme_->radiusBtn(), theme_->editBorder);
     // 行高读数显示实际像素（RowHeight 已过 DPI 缩放）—— 早先显示逻辑值
     // kRowHeights[density_]，150% DPI 下写着"32"实际占 48 像素，读数与眼睛看到的
     // 对不上。密度菜单/状态消息/状态栏用的是同一个缩放口径。
@@ -181,8 +182,8 @@ void SettingsDialog::PaintMiddle(HDC dc, const RECT& rc) {
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
 
     // 帮助按钮：圆底 + "?"。
-    ui::FillRound(dc, rcHelp_, theme_->wash, rcHelp_.bottom - rcHelp_.top);
-    ui::FrameRectColor(dc, rcHelp_, theme_->editBorder);
+    ui::FillRound(dc, rcHelp_, theme_->wash, theme_->R(rcHelp_.bottom - rcHelp_.top));
+    ui::FrameRoundColor(dc, rcHelp_, theme_->radiusBtn(), theme_->editBorder);
     ui::DrawTextRow(dc, theme_->fontBold, L"?", rcHelp_, theme_->accent,
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
 
@@ -223,7 +224,7 @@ void SettingsDialog::PaintMiddle(HDC dc, const RECT& rc) {
 }
 
 void SettingsDialog::PaintSectionHeader(HDC dc, const Item& item) {
-    ui::FillRectColor(dc, item.rc, theme_->rowHover);
+    ui::FillRound(dc, item.rc, theme_->rowHover, theme_->R(3));
     ui::DrawSeparator(dc, item.rc, false, theme_->line);
     const int ipx = theme_->iconSmall() - theme_->S(2);
     RECT ir{item.rc.left + theme_->S(24), item.rc.top + (item.rc.bottom - item.rc.top - ipx) / 2,
@@ -258,11 +259,11 @@ void SettingsDialog::PaintRow(HDC dc, int rowIndex) {
 
     const bool selected = row.entry->key == selKey_;
     if (selected) {
-        ui::FillRectColor(dc, rl.row, theme_->wash);
+        ui::FillRound(dc, rl.row, theme_->wash, theme_->R(3));
         RECT bar{rl.row.left, rl.row.top, rl.row.left + theme_->S(2), rl.row.bottom};
         ui::FillRectColor(dc, bar, theme_->accent);
     } else if (rowIndex == hoverRow_) {
-        ui::FillRectColor(dc, rl.row, theme_->rowHover);
+        ui::FillRound(dc, rl.row, theme_->rowHover, theme_->R(3));
     }
     // 行底一条极淡的分隔线（段与段之间靠标题条分，行与行之间靠这条线）。
     ui::DrawSeparator(dc, rl.row, false, theme_->line);
@@ -306,7 +307,7 @@ void SettingsDialog::PaintRow(HDC dc, int rowIndex) {
 }
 
 void SettingsDialog::PaintCheckbox(HDC dc, const RECT& rc, bool on, bool dim) {
-    const int radius = theme_->S(3);
+    const int radius = theme_->R(3);
     if (on) {
         ui::FillRound(dc, rc, dim ? theme_->disabled : theme_->accent, radius);
         const int px = theme_->S(11);
@@ -314,15 +315,15 @@ void SettingsDialog::PaintCheckbox(HDC dc, const RECT& rc, bool on, bool dim) {
         ui::DrawGlyph(dc, ico::IconId::Check, gr, px, theme_->bg, DT_CENTER | DT_VCENTER);
     } else {
         ui::FillRound(dc, rc, theme_->editBg, radius);
-        ui::FrameRectColor(dc, rc, dim ? theme_->editBorder : theme_->sub);
+        ui::FrameRoundColor(dc, rc, radius, dim ? theme_->editBorder : theme_->sub);
     }
 }
 
 void SettingsDialog::PaintSelect(HDC dc, const RECT& rc, const RECT& line,
                                  const std::wstring& text, bool dim) {
-    const int radius = theme_->S(3);
+    const int radius = theme_->R(3);
     ui::FillRound(dc, rc, dim ? theme_->rowHover : theme_->editBg, radius);
-    ui::FrameRectColor(dc, rc, theme_->editBorder);
+    ui::FrameRoundColor(dc, rc, radius, theme_->editBorder);
     const int chev = theme_->iconChevron();
     const int gap = theme_->S(4);   // 箭头与边框的距离：先算好再传，
                                     // 免得把间距混进"图标尺寸"里 —— 那样两个数会互相覆盖。
@@ -336,20 +337,20 @@ void SettingsDialog::PaintSelect(HDC dc, const RECT& rc, const RECT& line,
 void SettingsDialog::PaintNumber(HDC dc, const RECT& rc, const RECT& line,
                                  const std::wstring& text, const wchar_t* unit, bool dim,
                                  bool bad) {
-    const int radius = theme_->S(3);
+    const int radius = theme_->R(3);
     ui::FillRound(dc, rc, dim ? theme_->rowHover : theme_->editBg, radius);
-    ui::FrameRectColor(dc, rc, bad ? theme_->danger : theme_->editBorder);
-    // 【与 rl.edit 同界】EDIT 定位在 box.left..box.right（有单位时右边界收到
-    // unit.left - gap），左右都不额外内缩。早先绘制写死 S(4)/S(6)，与 EDIT 差
-    // 几个像素，点进编辑态文字就往左跳一截。现在数值文字矩形取 EDIT 的原边界，
-    // 单位矩形取 layout 的 rl.unit 原边界 —— 两处都用共享的 kValueUnitGap。
+    ui::FrameRoundColor(dc, rc, radius, bad ? theme_->danger : theme_->editBorder);
+    // 【与 rl.edit 同界】EDIT 左右各内缩 kEditHInset96（照抄导航栏地址框），
+    // 自绘文字与单位也按同一把尺子内缩，进/出编辑态文字都不跳位。
     const int ugap = theme_->S(kValueUnitGap);
-    RECT tr{rc.left, line.top, rc.right, line.bottom};
+    const int hInset = theme_->S(kEditHInset96);
+    RECT tr{rc.left + hInset, line.top, rc.right - hInset, line.bottom};
     // 单位住在框内右侧，数值右对齐到它左边。这样数字框与下拉/字符串框一样宽，
     // 一排值控件的左右边缘才会严格对齐（编辑时 EDIT 也只覆盖数值那一截）。
     if (unit && *unit) {
         const int unitW = ui::MeasureText(dc, theme_->font, unit);
-        RECT ur{rc.right - ugap - unitW, line.top, rc.right - ugap, line.bottom};
+        RECT ur{rc.right - hInset - ugap - unitW, line.top,
+                rc.right - hInset - ugap, line.bottom};
         ui::DrawTextRow(dc, theme_->font, unit, ur, theme_->sub,
                         DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_RIGHT);
         tr.right = std::min(tr.right, ur.left - ugap);
@@ -360,11 +361,12 @@ void SettingsDialog::PaintNumber(HDC dc, const RECT& rc, const RECT& line,
 
 void SettingsDialog::PaintTextField(HDC dc, const RECT& rc, const RECT& line,
                                     const std::wstring& text, bool dim) {
-    const int radius = theme_->S(3);
+    const int radius = theme_->R(3);
     ui::FillRound(dc, rc, dim ? theme_->rowHover : theme_->editBg, radius);
-    ui::FrameRectColor(dc, rc, theme_->editBorder);
-    // 与 rl.edit 同界（EDIT 铺满整个 box，无内缩），进入编辑态不跳位。
-    RECT tr{rc.left, line.top, rc.right, line.bottom};
+    ui::FrameRoundColor(dc, rc, radius, theme_->editBorder);
+    // 与 rl.edit 同界（EDIT 左右各内缩 kEditHInset96），进入编辑态不跳位。
+    const int hInset = theme_->S(kEditHInset96);
+    RECT tr{rc.left + hInset, line.top, rc.right - hInset, line.bottom};
     // 【右对齐 + 路径省略】与行内编辑框（EDIT 的 ES_RIGHT）保持同一种对齐 ——
     // 编辑时文字不能跳位置。而路径的**尾部**才是"要搜哪个目录"，所以省略号
     // 放在前面（DT_PATH_ELLIPSIS）："\a\b\c" 变成 "…\b\c" 比 "\a\b…" 有用。

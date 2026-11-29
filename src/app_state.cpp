@@ -71,6 +71,14 @@ void App::RegisterStateProviders() {
         s.activeTab = ActiveIndex();
         s.activePath = ActivePath();
         s.viewMode = ActiveViewModeIndex();
+        // 视图模式策略：与配置同源（不是再算一遍），保证回读反映真实落盘值。
+        const viewmodepolicy::Prefs& vp = Config::Get().s().viewPrefs;
+        s.viewReapplyOnNav = vp.reapplyOnNavigate;
+        s.viewSysFolderMode = vp.systemFolderMode;
+        s.viewModeRuleCount = static_cast<int>(vp.rules.size());
+        s.viewModeRules.clear();
+        for (const viewmodepolicy::DirRule& r : vp.rules)
+            s.viewModeRules.push_back(r.path + L"|" + std::to_wstring(r.mode));
         for (const auto& it : tabSet_.items()) s.tabPaths.push_back(it.path);
         Pane* activePane = ActivePane();
         if (activePane) s.itemCount = activePane->items;
@@ -122,8 +130,25 @@ void App::RegisterStateProviders() {
         s.aiPanelError = aiPanel_.lastError();
         s.aiPanelWebView = aiPanel_.webViewState();
 
-        // 键位覆盖表：hotkey.set/clear/reset 的回读面（与 Config 同一份真相）。
-        s.hotkeyOverrides = cfg.hotkeyOverrides;
+        // 键位：hotkey.set/clear/reset 的回读面。直接取输入端当前内存表
+        // （它就是 data/keymap.json 的内容，改完即刷新）—— 不再有第二份覆盖表。
+        //
+        // 【只出"与出厂不同"的那些】这个字段叫 hotkeyOverrides，语义一直是
+        // "相对出厂改了什么"，断言 `hotkeyOverrides=$changed` 也按这个比。
+        // 若把 112 条全倒出来，`hotkey.set{tab.close, Ctrl+W}` 这种"把出厂空键
+        // 显式写成它本来就生效的键"会变成前后两份快照一模一样 → 断言假失败。
+        // 全表在 config.set 的只读项 `hotkeys` 里（settings_reg_valid.cpp）。
+        //
+        // 【未绑定要出 "-" 而不是界面文案】BindingRow::key 在解绑时是给人看的
+        // "（未绑定）"，机器面拿它去比对会永远对不上文件里的哨兵。
+        s.hotkeyOverrides.clear();
+        for (const auto& r : input_.Rows()) {
+            if (r.isSequence) continue;              // 序列键另有一套（只读参考），不在这个面里
+            if (!r.custom && !r.unbound) continue;    // 出厂值不进这个面
+            // custom 行的 r.key 就是文件里写的那个值（非空才可能 custom）。
+            s.hotkeyOverrides.emplace_back(r.setting,
+                                           r.unbound ? std::wstring(kHotkeyDisabled) : r.key);
+        }
 
         // ---- 选中与焦点（观测面）----
         if (ShellView* host = ActiveShellViewHost()) {

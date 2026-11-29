@@ -6,6 +6,7 @@
 #include "tab_strip.h"
 
 #include "commands.h"   // CmdId / Args / Actor / CommandBus
+#include "config.h"     // tabOverflowMenu（» 溢出菜单策略）
 #include "json.h"       // 构造命令参数 json::Value
 #include "menu.h"
 
@@ -20,6 +21,14 @@ void TabStrip::ShowTabMenu(int index, POINT screen) {
     const bool canRight = index + 1 < n;
     // 重复判定已在 SetTabs 里算好（口径唯一，见 core::PathRepeated）。
     const bool hasDup = items_[i].hasDuplicate;
+    // 标签组：与颜色共用组标识（colorIdx）。未分组或组内只有自己时，
+    // 三个组动作都灰掉 —— 让"不可执行"在菜单里就可见，而不是点了没反应。
+    const int group = items_[i].colorIdx;
+    int groupCount = 0;
+    if (group > 0)
+        for (const auto& it : items_)
+            if (it.colorIdx == group) ++groupCount;
+    const bool noGroup = group <= 0 || groupCount < 2;
     // 锁定标签不可关；批量关闭还要看"目标集合里有没有非锁定的"。
     bool hasClosableOther = false, hasClosableLeft = false, hasClosableRight = false;
     for (int j = 0; j < n; ++j) {
@@ -61,6 +70,13 @@ void TabStrip::ShowTabMenu(int index, POINT screen) {
         // 颜色走二级菜单：8 档色板需要"当前色打勾"，塞进主菜单会撑到 20 行之外。
         // 这一行只负责打开色板，不是 tab.color 本身（同"排序方式 →"），不挂 Cmd。
         .Add(L"设置标签页颜色", kTabMenuColor, ico::IconId::Tag)
+        .Separator()
+        .Add(L"同组下一个标签", kTabMenuGroupNext, ico::IconId::ChevronRight, noGroup)
+            .Cmd(CmdId::TabGroupNext)
+        .Add(L"同组上一个标签", kTabMenuGroupPrev, ico::IconId::ChevronLeft, noGroup)
+            .Cmd(CmdId::TabGroupPrev)
+        .Add(L"关闭同组其他标签", kTabMenuGroupClose, ico::IconId::Close, noGroup)
+            .Cmd(CmdId::TabGroupClose)
         .Separator()
         .Add(L"复制标签", kTabMenuClone, ico::IconId::Copy).Cmd(CmdId::TabClone)
         .Add(items_[i].locked ? L"解锁标签" : L"锁定标签", kTabMenuToggleLock,
@@ -107,7 +123,7 @@ void TabStrip::ShowTabMenu(int index, POINT screen) {
     // 锚点键带标签下标：不同标签的右键菜单是不同锚点。
     const std::wstring toggleKey = L"tab.menu." + std::to_wstring(index);
     ui::MenuOptions opt;
-    opt.maxRows = 36;   // 原 21 行 + 最近关闭最多 12 行（标题+10 条+分隔）
+    opt.maxRows = 40;   // 原 21 行 + 组操作 4 行 + 最近关闭最多 12 行（标题+10 条+分隔）
     opt.toggleKey = toggleKey.c_str();
     const int action = menu.Show(hwnd_, *theme_, screen, opt);
     if (action < 0) return;
@@ -127,6 +143,39 @@ void TabStrip::ShowTabMenu(int index, POINT screen) {
                           ? items_[static_cast<size_t>(index)].id
                           : -1;
     PostMessageW(parent_, WM_APP_TAB_MENU, static_cast<WPARAM>(tabId),
+                 static_cast<LPARAM>(action));
+}
+
+void TabStrip::ShowEmptyAreaMenu(POINT screen) {
+    // 标签栏空白处没有目标标签：只列不依赖具体标签的动作。
+    // 动作号复用 kTabMenu*，App::ShowTabMenu 在"找不到标签就放弃"之前处理
+    // 这三条（index=-1 传过去，不会被静默吞掉）。
+    ui::Menu menu;
+    menu.Add(L"新建标签页", kTabMenuNew, ico::IconId::Add).Cmd(CmdId::TabNew)
+        .Add(L"标签切换器...", kTabMenuSwitcher, ico::IconId::Search)
+        .Cmd(CmdId::TabSwitcher);
+    if (canReopen_)
+        menu.Separator()
+            .Add(L"重新打开关闭的标签", kTabMenuReopen, ico::IconId::Refresh)
+            .Cmd(CmdId::TabReopenClosed);
+    if (!closed_.empty()) {
+        menu.Separator().Add(L"最近关闭", -1, ico::IconId::Refresh, true);
+        const int shown = std::min<int>(10, static_cast<int>(closed_.size()));
+        for (int k = 0; k < shown; ++k) {
+            const std::wstring& p = closed_[static_cast<size_t>(k)];
+            std::wstring label = nav::Leaf(p);
+            if (label.empty()) label = p;
+            menu.AddPath(label, p, kTabMenuReopenBase + k, false);
+        }
+    }
+
+    ui::MenuOptions opt;
+    opt.toggleKey = L"tab.menu.empty";
+    const int action = menu.Show(hwnd_, *theme_, screen, opt);
+    if (action < 0) return;
+
+    // -1 = 无目标标签：App 侧据此跳过所有需要具体标签的动作。
+    PostMessageW(parent_, WM_APP_TAB_MENU, static_cast<WPARAM>(-1),
                  static_cast<LPARAM>(action));
 }
 
@@ -161,19 +210,25 @@ void TabStrip::ShowTabColorMenu(int index, POINT screen) {
 }
 
 void TabStrip::ShowOverflowMenu(POINT screen) {
-    // 只列出**当前看不见**的标签；滚到最右端时隐藏集合可能为空，退回全量列表。
+    // 策略可配：hidden（默认）= 只列当前看不见的标签，滚到最右端时退回全量；
+    // all = 直接列全部。没有隐藏项时两种策略一致。
+    const bool showAll = Config::Get().s().tabOverflowMenu == L"all";
     const int viewLeft = 0;
     const int viewRight = overflow_ ? tabViewRight_ : 32767;
     std::vector<int> hidden;
     hidden.reserve(items_.size());
-    for (size_t i = 0; i < items_.size() && i < tabRects_.size(); ++i) {
-        const RECT& r = tabRects_[i];
-        const bool fullyVisible = r.left >= viewLeft && r.right <= viewRight;
-        if (!fullyVisible) hidden.push_back(static_cast<int>(i));
-    }
-    if (hidden.empty()) {
-        hidden.clear();
+    if (showAll) {
         for (size_t i = 0; i < items_.size(); ++i) hidden.push_back(static_cast<int>(i));
+    } else {
+        for (size_t i = 0; i < items_.size() && i < tabRects_.size(); ++i) {
+            const RECT& r = tabRects_[i];
+            const bool fullyVisible = r.left >= viewLeft && r.right <= viewRight;
+            if (!fullyVisible) hidden.push_back(static_cast<int>(i));
+        }
+        if (hidden.empty()) {
+            hidden.clear();
+            for (size_t i = 0; i < items_.size(); ++i) hidden.push_back(static_cast<int>(i));
+        }
     }
 
     ui::Menu menu;

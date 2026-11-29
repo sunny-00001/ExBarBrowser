@@ -1,6 +1,7 @@
 #include "bookmark_drop.h"
 
 #include "bookmark_bar.h"
+#include "drop_paths.h"
 #include "log.h"
 
 #include <shlobj.h>
@@ -8,65 +9,6 @@
 #include <vector>
 
 namespace {
-
-std::wstring PidlToPathOrNamespace(LPCITEMIDLIST pidl) {
-    if (!pidl) return std::wstring();
-    // 优先 shell 解析名：虚拟项（此电脑/网络…）与命名空间扩展保持 ::{GUID} 形态，
-    // 导航与图标解析都认这个。
-    PWSTR pns = nullptr;
-    if (SUCCEEDED(SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, &pns)) && pns && *pns) {
-        std::wstring ns = pns;
-        CoTaskMemFree(pns);
-        if (ns.rfind(L"::{", 0) == 0) return ns;
-        // 非命名空间解析名只做兜底，先试文件系统路径。
-        wchar_t path[MAX_PATH * 2] = L"";
-        if (SHGetPathFromIDListW(pidl, path) && path[0]) return path;
-        return ns;
-    }
-    wchar_t path[MAX_PATH * 2] = L"";
-    if (SHGetPathFromIDListW(pidl, path) && path[0]) return path;
-    return std::wstring();
-}
-
-std::vector<std::wstring> ExtractPaths(IDataObject* pdo) {
-    std::vector<std::wstring> paths;
-    if (!pdo) return paths;
-
-    // 首选 CFSTR_SHELLIDLIST（shell 拖放标准格式，含 CIDA PIDL 数组）。
-    const UINT cf = RegisterClipboardFormatW(CFSTR_SHELLIDLIST);
-    FORMATETC fe = {static_cast<CLIPFORMAT>(cf), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-    STGMEDIUM sm = {};
-    if (SUCCEEDED(pdo->GetData(&fe, &sm))) {
-        CIDA* cida = static_cast<CIDA*>(GlobalLock(sm.hGlobal));
-        if (cida && cida->cidl > 0) {
-            // aoffset[0]=父 PIDL，aoffset[1..cidl]=子项（相对父），ILCombine 拼全。
-            LPCITEMIDLIST parent =
-                reinterpret_cast<LPCITEMIDLIST>(reinterpret_cast<BYTE*>(cida) + cida->aoffset[0]);
-            for (UINT i = 1; i <= cida->cidl; ++i) {
-                LPCITEMIDLIST child =
-                    reinterpret_cast<LPCITEMIDLIST>(reinterpret_cast<BYTE*>(cida) +
-                                                    cida->aoffset[i]);
-                PIDLIST_ABSOLUTE full = ILCombine(parent, child);
-                if (!full) continue;
-                std::wstring p = PidlToPathOrNamespace(full);
-                CoTaskMemFree(full);
-                if (!p.empty()) paths.push_back(std::move(p));
-            }
-        }
-        if (cida) GlobalUnlock(sm.hGlobal);
-        ReleaseStgMedium(&sm);
-        return paths;
-    }
-
-    // 回退：部分虚拟项不从 IDataObject 给 IDList，用 SHGetIDListFromObject。
-    PIDLIST_ABSOLUTE pidlObj = nullptr;
-    if (SUCCEEDED(SHGetIDListFromObject(pdo, &pidlObj)) && pidlObj) {
-        std::wstring p = PidlToPathOrNamespace(pidlObj);
-        CoTaskMemFree(pidlObj);
-        if (!p.empty()) paths.push_back(std::move(p));
-    }
-    return paths;
-}
 
 class DropTarget : public IDropTarget {
 public:
@@ -123,7 +65,7 @@ public:
             LogDbg(L"[bmk] OLE drop screen=%ld,%ld spot=%d idx=%d into=%d", p.x, p.y,
                    spot.valid ? 1 : 0, spot.index, spot.folderIndex);
         }
-        const std::vector<std::wstring> paths = ExtractPaths(pdo);
+        const std::vector<std::wstring> paths = ExtractDroppedPaths(pdo);
         const int added = owner_ ? owner_->ApplyDroppedPaths(paths, spot) : 0;
         *pdwEffect = added > 0 ? DROPEFFECT_COPY : DROPEFFECT_NONE;
         LogDbg(L"[bmk] 拖放（走命令总线）：成功 %d，跳过 %zu", added, paths.size() - added);

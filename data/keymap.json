@@ -394,22 +394,22 @@
     {
       "setting": "hotkeyFileHash",
       "command": "FileHash",
-      "key": ""
+      "key": "Ctrl+Alt+H"
     },
     {
       "setting": "hotkeyFolderCompare",
       "command": "FolderCompare",
-      "key": ""
+      "key": "Ctrl+Alt+F"
     },
     {
       "setting": "hotkeySessionSave",
       "command": "SessionSave",
-      "key": ""
+      "key": "Ctrl+Alt+Shift+S"
     },
     {
       "setting": "hotkeySessionRestore",
       "command": "SessionRestore",
-      "key": ""
+      "key": "Ctrl+Alt+Shift+R"
     },
     {
       "setting": "hotkeyGoTab1",

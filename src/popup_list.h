@@ -51,8 +51,10 @@ struct PopupRow {
     //   2. 未勾选行用**三个 ASCII 空格**占位。Segoe UI 的空格比 "✓" 窄，
     //      于是勾选行与未勾选行的文字**横向对不齐**（差一个勾号宽）。
     //   3. 勾号混在文字里，弹层量宽时把它算进文案，同一列的文字宽度忽宽忽窄。
-    // 现在勾号走**独立的一列**（见 HasCheckedRow / PopupCheckColWidth），
-    // 与 Win32 / Windows 11 Fluent / ARIA menuitemcheckbox 同一口径。
+    // 现在勾号走**单槽**（见 DrawListRow）：与图标共用一个图标槽，不再单开一列。
+    // 无图标的勾选行勾居中画在槽里；有图标又勾选的行在图标右下角叠小勾角标
+    // （dopus 状态图标画法）。HasCheckedRow / PopupCheckColWidth 仍保留供测试与
+    // 历史文档引用，但绘制层已不再据此开列。
     bool checked = false;
     // 行右端的快捷键文案（"Ctrl+Shift+T" / "Shift+Left" / 序列 "t b"）。空 = 不画。
     //
@@ -67,19 +69,47 @@ struct PopupRow {
     // 弹层只负责画，不认识键位表。
     // 放在最后：老调用方的 7/8/9 字段聚合初始化不必改。
     std::wstring shortcut;
+    // 就地展开/收起（菜单里的折叠段，如列头菜单的「分组」）。
+    //
+    // 【与 folder 的分工，别混用】
+    //   folder     —— "这里还有下一级，会向右弹出**另一个**菜单"。本工程没有真
+    //                 子菜单，那条路一律是"一级 Show 返回 → 二级 Show"；
+    //   expandable —— "在同一弹层里就地长出子行"。点击/回车**不关闭**菜单，只切换
+    //                 展开态并让宿主重建行内容（见 PopupExpand::onToggle）。
+    // chevron 方向即展开态：收起指右（还有东西可以长出），展开指下。
+    bool expandable = false;
+    bool expanded = false;
+    // 缩进层级（折叠段的子行 = 1）。单位与树模式 TreeNode::depth 同口径：
+    // 每级一个图标槽宽。子行靠它表达"我属于上面那一行"，不靠文案前缀空格。
+    int indent = 0;
 };
 
-// 弹层要不要留"勾选列"：只要有一行可勾选就留**整列**（Win32 菜单的规矩）。
+// 就地展开/收起（弹层的**可选能力**，与 PopupReorder 同一类通道）。
 //
-// 未勾选的行在同一列里留空 —— 不用空格占位（见 PopupRow::checked 的说明）。
-// 整列都没有勾选时，这一列不出现，菜单左边距跟从前一样（不留空槽）。
+// 【为什么必须有它】分组档位只有 6 条，而且用户是"边看边试"：换一个维度看列表
+// 怎么变、不对再换一个。走"一级 Show 返回 → 二级 Show"的话，每换一次档都要
+// 重新右键列头 → 再点分组 → 再点档位，三步；就地折叠只要在同一个菜单里连点。
+struct PopupExpand {
+    // 点击可展开行时调用：宿主把新的行内容填进 out，弹层就地刷新（不关窗口）。
+    // 返回 false = 不刷新（弹层保持原内容）。row 是**当前显示的那份**行号。
+    //
+    // 【out 必须填"完整的新行列表"】不是只填新增的几行 —— 弹层整表重填
+    // （LB_RESETCONTENT），折叠时靠"这次不填子行"来表达收起。
+    std::function<bool(int row, std::vector<PopupRow>* out)> onToggle;
+};
+
+// 弹层里有没有勾选行（供测试断言/历史口径用）。
+//
+// 【注意】方案 C 起绘制层不再据此开"独立勾选列"：勾与图标共用一个图标槽，
+// 所以这个函数的结果已不影响布局宽度，只表达"这一组行里存在勾选态"这一事实。
 inline bool HasCheckedRow(const std::vector<PopupRow>& rows) {
     for (const auto& r : rows)
         if (!r.separator && r.checked) return true;
     return false;
 }
 
-// 勾选列宽 = 图标槽宽。勾号按图标的同一尺寸画，两列等宽才不别扭。
+// 历史口径的"勾选列宽 = 图标槽宽"。方案 C 起绘制层不再调用它（共槽不需要
+// 额外宽度），保留供测试/文档引用，别删。
 inline int PopupCheckColWidth(int iconS) { return iconS; }
 
 // 弹层的初态：打开时预选哪一行、要不要滚到它。
@@ -247,10 +277,12 @@ inline bool PopupUpIsOpeningRelease(bool downInList, bool downOutside, bool upIn
 //   不创建窗口、不改任何状态。传 nullptr = 不做"再点即收"判定。
 // init：初态（预选/滚到某行）。默认 -1 = 与以前完全一致。
 // reorder：可选的行内拖拽重排通道（见 PopupReorder）。默认 = 不启用拖拽。
+// expand：可选的就地展开/收起通道（见 PopupExpand）。默认 = 不可展开
+//   （所有行的 expandable 都会被忽略，点击照常选中并关窗）。
 int ShowPopupList(HWND owner, const Theme& theme, POINT screen,
                   const std::vector<PopupRow>& rows, int minWidthPx = 0,
                   bool exactWidth = false, int maxRows = 20, const wchar_t* toggleKey = nullptr,
-                  PopupInitial init = {}, PopupReorder reorder = {});
+                  PopupInitial init = {}, PopupReorder reorder = {}, PopupExpand expand = {});
 
 // 文件夹树：模态，返回选中节点的 path（空 = 取消）。screen 为屏幕坐标。
 // 点击行主体 = 导航到该文件夹；点击右侧 chevron = 就地展开/收回子节点。

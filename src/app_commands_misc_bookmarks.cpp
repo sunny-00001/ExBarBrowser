@@ -451,4 +451,28 @@ void App::RegisterBookmarkCommands() {
         return true;
     });
 
+    // B1（2026-11-28）：分类的「打开全部」。人侧菜单逐项走 fs.open.tab，
+    // "整组"意图无命令名。handler 直接复用 BookmarkBar 的唯一实现，不重写
+    // 收集/打开逻辑；打开标签是异步的，返回实际打开数供调用方核对。
+    regR(CmdId::BmkOpenAll, [this](const Args& args, json::Value* out) -> bool {
+        const std::wstring id = args.Str(L"id");
+        if (id.empty()) {
+            CommandBus::Get().NoteFailure(L"缺少必填参数：id");
+            return false;
+        }
+        const bool background = args.Bool(L"background", false);
+        const int opened = bookmarkBar_.OpenFolderChildrenInTabs(id, background);
+        if (opened <= 0) {
+            // OpenFolderChildrenInTabs 内部已对"无子项/非分类"报 NoteFailure，
+            // 这里不重复报；返回 false 让调用方知道没有打开任何标签。
+            return false;
+        }
+        if (out) {
+            json::Value root = json::Value::MakeObject();
+            root.Set(L"opened", json::Value::MakeInt(opened));
+            *out = std::move(root);
+        }
+        return true;
+    });
+
 }

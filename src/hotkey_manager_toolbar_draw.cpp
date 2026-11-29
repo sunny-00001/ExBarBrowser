@@ -11,9 +11,11 @@
 #include "ui_draw.h"
 
 void HotkeyManager::PaintToolbar(HDC dc) {
-    // 工具栏是通栏的，底色比内容区高一档（barAlt = editBg）：
-    // 不这样的话它与下面的三栏糊成一片，"这是一条可点的条"这个读法就没有了。
-    ui::FillRectColor(dc, toolbar_, theme_->barAlt);
+    // 工具栏是通栏的，底色取 editBg（与输入框同一档"浮起"色）：
+    // 深色下它比内容区高一档，浅色下与内容区同色 —— 后者靠下缘那条分隔线
+    // 把"这是一条可点的条"读出来。以前这里用的是 barAlt 令牌，值与 editBg
+    // 恒等，只多一个名字（已删）。
+    ui::FillRectColor(dc, toolbar_, theme_->editBg);
     RECT sep{toolbar_.left, toolbar_.bottom - 1, toolbar_.right, toolbar_.bottom};
     ui::DrawSeparator(dc, sep, false, theme_->line);
 
@@ -47,31 +49,37 @@ void HotkeyManager::PaintToolbar(HDC dc) {
         // 【为什么用"填色"而不是"按下态"】它表达的是**当前状态**（我在看哪张表），
         // 与录制按钮开着时整颗转强调色是同一套读法。反过来用"凹陷/描边"表达，
         // 用户得先知道"这两颗是互斥开关"才看得懂。
-        const bool isTab = (b.id == kToolTabChord || b.id == kToolTabSeq);
+        const bool isTab = (b.id == kToolTabChord || b.id == kToolTabSeq ||
+                            b.id == kToolTabMouse);
         const bool on = (b.id == kToolTabChord && tableType_ == kTypeChord) ||
-                        (b.id == kToolTabSeq && tableType_ == kTypeSeq);
+                        (b.id == kToolTabSeq && tableType_ == kTypeSeq) ||
+                        (b.id == kToolTabMouse && tableType_ == kTypeMouse);
 
+        // 纯图标按钮：状态只用底色表达，不画任何描边。圆角填充配直角描边
+        // 会在四个角上露馅，而且一排带框的图标看起来像一排输入框 —— 这不是
+        // 工具栏该有的读法。
         if (isTab) {
             if (on) {
                 ui::FillRound(dc, rc, theme_->accent, radius);
             } else if (hot) {
                 ui::FillRound(dc, rc, theme_->hover, radius);
             } else {
-                // 未选中的那颗也给一层底与描边：两颗并排时，只有一颗有形状会让
-                // 人以为另一颗是标签而不是按钮。
+                // 未选中的那颗也给一层底：两颗并排时只有一颗有形状，会让人
+                // 以为另一颗是标签而不是按钮。
                 ui::FillRound(dc, rc, theme_->editBg, radius);
-                ui::FrameRectColor(dc, rc, theme_->editBorder);
             }
         } else if (!enabled) {
-            // 禁用态不画底：一条灰字已经说明"现在不能用"，
-            // 再给它一块底会让人以为可以点。
+            // 禁用态不画底：灰色图标已经说明"现在不能用"。
+        } else if (pressedTool_ == b.id) {
+            // 按下态：这一帧给一次明确的"按到了"反馈（点到抬起之间），
+            // 用户不再需要靠状态栏文字去猜按钮有没有收到点击。
+            ui::FillRound(dc, rc, theme_->softSel, radius);
         } else if (hot) {
             ui::FillRound(dc, rc, isPrimary ? theme_->accent : theme_->hover, radius);
         } else if (isPrimary) {
-            // 主操作常驻强调色描边：它是这个面板 90% 的动作，
-            // 不能要求用户先悬停才发现"这里能点"。
-            ui::FillRound(dc, rc, theme_->editBg, radius);
-            ui::FrameRectColor(dc, rc, theme_->accent);
+            // 主操作常驻一层浅强调底（不描边）：它仍是这个面板 90% 的动作，
+            // 但不能靠边框来喊"这里能点"。
+            ui::FillRound(dc, rc, theme_->softSel, radius);
         }
 
         COLORREF fg = theme_->text;
@@ -80,15 +88,10 @@ void HotkeyManager::PaintToolbar(HDC dc) {
         else if (hot && isPrimary) fg = theme_->selSolidFg;
         else if (isPrimary) fg = theme_->accent;
 
-        const int padIn = theme_->S(4);
-        RECT ir{rc.left + padIn, rc.top + (rc.bottom - rc.top - iconPx) / 2,
-                rc.left + padIn + iconPx, rc.top + (rc.bottom - rc.top - iconPx) / 2 + iconPx};
-        ui::DrawGlyph(dc, b.icon, ir, iconPx, fg);
-        if (b.text && *b.text) {
-            RECT tr{ir.right + theme_->S(6), rc.top, rc.right - padIn, rc.bottom};
-            ui::DrawTextRow(dc, theme_->font, b.text, tr, fg,
-                            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-        }
+        // 图标在按钮矩形里居中：文字已搬到 tip，不需要给右侧留空。
+        const int ix = rc.left + (rc.right - rc.left - iconPx) / 2;
+        const int iy = rc.top + (rc.bottom - rc.top - iconPx) / 2;
+        ui::DrawGlyph(dc, b.icon, {ix, iy, ix + iconPx, iy + iconPx}, iconPx, fg);
     }
 
     // ---- 右端：搜索框 + 录制按钮 ----
@@ -96,16 +99,15 @@ void HotkeyManager::PaintToolbar(HDC dc) {
     // 【为什么搜索框在这里而不是中栏顶部】它原来独占中栏顶部一整行（~34px），
     // 而那一行只放了一个输入框。搬到工具栏后：① 列表多出整整一行的高度；
     // ② "找到它 → 改它"落在同一条视觉带上，眼睛不用上下跳两次。
-    const int searchRadius = theme_->radiusBtn();
+    const int searchRadius = theme_->radiusBtn();   // 4px@96dpi，与地址栏 kFieldRadius96 同档
     if (searchField_.right > searchField_.left) {
-        ui::FillRound(dc, searchField_, theme_->barAlt, searchRadius);
-        ui::FrameRectColor(dc, searchField_, recording_ ? theme_->accent : theme_->editBorder);
-        const int sipx = theme_->iconSmall();
-        RECT icon{searchField_.left + theme_->S(8),
-                  searchField_.top + (searchField_.bottom - searchField_.top - sipx) / 2,
-                  searchField_.left + theme_->S(8) + sipx,
-                  searchField_.top + (searchField_.bottom - searchField_.top - sipx) / 2 + sipx};
-        ui::DrawGlyph(dc, ico::IconId::Search, icon, sipx, theme_->sub);
+        // 与地址框同一个画法：圆角填充 → 圆角描边。以前是 FillRound 配
+        // FrameRectColor（圆角底 + 直角框），四个角必然露馅，看着就"没对齐"。
+        ui::FillRound(dc, searchField_, theme_->editBg, searchRadius);
+        ui::FrameRoundColor(dc, searchField_, searchRadius,
+                            recording_ ? theme_->accent : theme_->editBorder);
+        if (searchIconRc_.right > searchIconRc_.left)
+            ui::DrawGlyph(dc, ico::IconId::Search, searchIconRc_, theme_->iconSmall(), theme_->sub);
     }
     if (recordBtn_.right > recordBtn_.left) {
         // 录制按钮：开了之后按键不再进搜索框，而是被译成组合键做筛选
@@ -115,9 +117,9 @@ void HotkeyManager::PaintToolbar(HDC dc) {
         } else if (hoverRecord_) {
             ui::FillRound(dc, recordBtn_, theme_->rowHover, searchRadius);
         } else {
-            ui::FillRound(dc, recordBtn_, theme_->barAlt, searchRadius);
+            // 与纯图标动作按钮同一套读法：只用底色，不描边。
+            ui::FillRound(dc, recordBtn_, theme_->softSel, searchRadius);
         }
-        if (!recording_) ui::FrameRectColor(dc, recordBtn_, theme_->editBorder);
         const int kpx = theme_->iconSmall();
         RECT kir{recordBtn_.left + (recordBtn_.right - recordBtn_.left - kpx) / 2,
                  recordBtn_.top + (recordBtn_.bottom - recordBtn_.top - kpx) / 2,

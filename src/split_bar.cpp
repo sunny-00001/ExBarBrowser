@@ -270,6 +270,14 @@ void SplitBar::NoteDrag(const POINT& screenPt, bool final) {
 }
 
 void SplitBar::Paint(HWND h) {
+    // theme_ 在 Create 里先赋值再建窗，正常路径永不为空。真为空时只把更新区
+    // 校验掉、不画 —— 不要退回 GetSysColor：那是第二套调色板（深色下是纯白，
+    // 一条 6px 的白边比不画还刺眼）。ValidateRect 而不是直接 return：
+    // 不校验更新区会变成 WM_PAINT 死循环。
+    if (!theme_) {
+        ValidateRect(h, nullptr);
+        return;
+    }
     // 【底色 + 中线】两种边界、同一套观感：
     //
     //   内容 | bg | line | bg | 内容
@@ -296,16 +304,15 @@ void SplitBar::Paint(HWND h) {
     // （实测反馈：未拖动却在双栏中间显示拖动指示）。外缘是"这一栏的边框"，
     // 语义正是 DOpus 说的「双栏必须显示 border 区分源/目标」；而且它离中线足够远，
     // 不会与拖动手势的反馈混淆。静止时中线保持 1px 的 theme_.line —— 中间必须干净。
-    const COLORREF bg = theme_ ? theme_->bg : GetSysColor(COLOR_WINDOW);
+    const COLORREF bg = SurfaceBackgroundFill(*theme_, theme_->bg);
     const bool live = dragging_ || hover_;
-    const COLORREF lineColor =
-        theme_ ? (live ? theme_->accent : theme_->line) : GetSysColor(COLOR_3DSHADOW);
-    const COLORREF accent = theme_ ? theme_->accent : GetSysColor(COLOR_HIGHLIGHT);
+    const COLORREF lineColor = live ? theme_->accent : theme_->line;
+    const COLORREF accent = theme_->accent;
     // 两条强调线的粗细来自设置 splitMarkThick（默认 2）：以前写死 S(2)，
     // 高 DPI 下显得太细、低分辨率下又偏粗 —— 纯手感值。
     // 活动侧条与悬停线同档：两者都表示"命令打到这一栏"，粗细不该分家。
     const int markThick = Config::Get().s().splitMarkThick;
-    const int liveThick = theme_ ? theme_->S(markThick) : markThick;
+    const int liveThick = theme_->S(markThick);
     const int sideThick = liveThick;
     const bool vertical = vertical_;
 

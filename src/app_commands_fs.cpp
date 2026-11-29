@@ -182,7 +182,11 @@ void App::RegisterFsCommands() {
     });
     reg(CmdId::FsOpenInNewWindow, [this](const Args& args) {
         const std::wstring path = pathutil::ToShellPath(args.Str(L"path"));
-        if (path.empty() || !tf::Exists(path)) {
+        // 用 PathOpenable 而不是 tf::Exists：命名空间（::{GUID} / shell:）没有
+        // 文件系统语义，GetFileAttributes 必然判"不存在" —— 地址栏 Shift+Enter
+        // 打开「此电脑」会报"目标不存在"，而裸 Enter / Ctrl+Enter 都正常。
+        // PathOpenable 正是"命名空间放行、普通路径走 tf::Exists"的唯一入口。
+        if (path.empty() || !PathOpenable(path)) {
             if (!path.empty()) {
                 LogDbg(L"[cmd] FsOpenInNewWindow 目标不存在：%s", path.c_str());
                 CommandBus::Get().NoteFailure(L"目标不存在：" + path);
